@@ -100,7 +100,8 @@ WallpaperSplitter::WallpaperSplitter(QWidget *parent)
             style()->standardIcon(QStyle::SP_ComputerIcon)), tr("Monitors"));
     monitorsAction->setObjectName(QStringLiteral("monitorsAction"));
     connect(monitorsAction, &QAction::triggered, this, [this] {
-        MonitorsDialog dialog(MonitorLayout::connectedMonitors(), AppSettings::loadMonitors(), this);
+        DBusPlasmaApplicator applicator;
+        MonitorsDialog dialog(MonitorLayout::connectedMonitors(), AppSettings::loadMonitors(), applicator, this);
         if (dialog.exec() != QDialog::Accepted) return;
         AppSettings::saveMonitors(dialog.preferences());
         refreshMonitors();

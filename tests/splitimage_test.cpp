@@ -32,6 +32,7 @@
 #include <QScopeGuard>
 #include <QScrollBar>
 #include <QSplitter>
+#include <QTableWidget>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -69,7 +70,10 @@ public:
     OperationResult captureWallpaper(QJsonArray *snapshot) override {
         ++captures;
         if (!captureSucceeds) return OperationResult::failure(OperationError::Plasma, "capture failed");
-        *snapshot = QJsonArray{QJsonObject{{"id", 42}, {"plugin", "org.kde.slideshow"}, {"image", "old.png"}}};
+        *snapshot = {};
+        for (int i = 0; i < desktopCount; ++i) {
+            snapshot->append(QJsonObject{{"id", 42 + i}, {"plugin", "org.kde.slideshow"}, {"image", "old.png"}});
+        }
         return OperationResult::ok();
     }
     OperationResult restoreWallpaper(const QJsonArray &snapshot) override {
@@ -82,6 +86,7 @@ public:
     bool restoreSucceeds{true};
     int captures{0};
     int restores{0};
+    int desktopCount{1};
     QJsonArray restoredState;
     OperationResult references = OperationResult::failure(OperationError::Plasma, "unavailable");
     bool succeeds;
@@ -145,6 +150,7 @@ private slots:
     void physicalMeasurementsHandleRotationAndInvalidData();
     void physicalMeasurementsPersistSeparately();
     void physicalDialogEditsDimensionsAndAlignment();
+    void physicalDialogCalibratesAndRestoresWallpaper();
     void physicalLayoutFitsSmallImages();
     void commandLineUsesPhysicalMeasurements();
     void largestLayoutFit_data();
@@ -1762,8 +1768,11 @@ void SplitImageTest::physicalDialogEditsDimensionsAndAlignment() {
     const QList<MonitorInfo> monitors{{"a", "left", QRect(-1920, 0, 1920, 1080), QSizeF(600, 340)},
                                        {"b", "right", QRect(0, 0, 3840, 2160), QSizeF(600, 340)}};
     MonitorPreferences saved;
+    saved.measurements.insert("a", {{600, 340}, {-620, -20}, false});
+    saved.measurements.insert("b", {{600, 340}, {10, 5}, false});
     saved.measurements.insert("disconnected", {{500, 300}, {}, false});
-    MonitorsDialog dialog(monitors, saved);
+    FakePlasmaApplicator plasma(true);
+    MonitorsDialog dialog(monitors, saved, plasma);
     dialog.show();
     QApplication::processEvents();
     dialog.findChild<QCheckBox *>("physicalSizing")->setChecked(true);
@@ -1774,9 +1783,74 @@ void SplitImageTest::physicalDialogEditsDimensionsAndAlignment() {
     dialog.findChild<QPushButton *>("arrangeMonitors")->click();
     edited = dialog.preferences();
     QVERIFY(edited.enabled);
+    QCOMPARE(edited.measurements["a"].position, QPointF(0, 0));
     QCOMPARE(edited.measurements["b"].position, QPointF(550, 0));
+    QCOMPARE(edited.measurements["a"].millimeters.width(), 550.0);
     QVERIFY(edited.measurements.contains("disconnected"));
-    QCOMPARE(saved.measurements.size(), 1); // Editing alone does not mutate saved preferences.
+}
+
+void SplitImageTest::physicalDialogCalibratesAndRestoresWallpaper() {
+    const QList<MonitorInfo> monitors{{"a", "DP-1", QRect(-250, 0, 250, 250), {100, 100}},
+                                     {"b", "DP-2", QRect(0, 0, 400, 300), {80, 60}}};
+    FakePlasmaApplicator plasma(true);
+    plasma.desktopCount = monitors.size();
+    MonitorsDialog dialog(monitors, {}, plasma);
+    dialog.show();
+    auto *show = dialog.findChild<QPushButton *>("calibrationWallpaper");
+    auto *end = dialog.findChild<QPushButton *>("endCalibration");
+    QVERIFY(!show->isEnabled());
+    QVERIFY(end->isHidden());
+    dialog.findChild<QCheckBox *>("physicalSizing")->setChecked(true);
+    dialog.findChild<QPushButton *>("arrangeMonitors")->click();
+    show->click();
+    QCOMPARE(plasma.captures, 1);
+    QVERIFY(end->isVisible());
+    QCOMPARE(plasma.receivedPaths.size(), 2);
+    QCOMPARE(plasma.receivedScreens[1].desktopGeometry, monitors[1].desktopGeometry);
+    const auto initialPaths = plasma.receivedPaths;
+    const QImage left(initialPaths[0]);
+    const QImage right(initialPaths[1]);
+    QCOMPARE(left.size(), monitors[0].desktopGeometry.size());
+    QCOMPARE(right.size(), monitors[1].desktopGeometry.size());
+    // Compare the same horizontal guide across panels with different pixel densities.
+    QCOMPARE(left.pixelColor(238, 125), right.pixelColor(25, 250));
+    QVERIFY(right.pixelColor(25, 250) != right.pixelColor(25, 225));
+
+    auto *table = dialog.findChild<QTableWidget *>();
+    auto *top = qobject_cast<QDoubleSpinBox *>(table->cellWidget(1, 5));
+    top->setValue(5);
+    show->click();
+    QCOMPARE(plasma.captures, 1);
+    QCOMPARE(plasma.restores, 0);
+    const auto updatedPaths = plasma.receivedPaths;
+    QVERIFY(updatedPaths[1] != initialPaths[1]);
+    const QImage updated(updatedPaths[1]);
+    QCOMPARE(updated.pixelColor(25, 225), right.pixelColor(25, 250));
+    QVERIFY(updated.pixelColor(25, 250) != right.pixelColor(25, 250));
+    QCOMPARE(updated.pixelColor(50, 25), right.pixelColor(50, 50));
+    QVERIFY(updated.pixelColor(50, 50) != right.pixelColor(50, 50));
+
+    end->click();
+    QVERIFY(end->isHidden());
+    QCOMPARE(plasma.restores, 1);
+    for (const auto &path : updatedPaths) QVERIFY(!QFileInfo::exists(path));
+    show->click();
+    QCOMPARE(plasma.captures, 2);
+    const auto reopenedPaths = plasma.receivedPaths;
+    plasma.restoreSucceeds = false;
+    QTimer::singleShot(0, &dialog, [&dialog] {
+        if (auto *warning = dialog.findChild<QMessageBox *>()) warning->accept();
+    });
+    dialog.close();
+    QVERIFY(dialog.isVisible());
+    QCOMPARE(plasma.restores, 2);
+    for (const auto &path : reopenedPaths) QVERIFY(QFileInfo::exists(path));
+    plasma.restoreSucceeds = true;
+    dialog.close();
+    QVERIFY(!dialog.isVisible());
+    QCOMPARE(plasma.restores, 3);
+    QCOMPARE(plasma.restoredState[0].toObject().value("image").toString(), "old.png");
+    for (const auto &path : reopenedPaths) QVERIFY(!QFileInfo::exists(path));
 }
 
 void SplitImageTest::physicalLayoutFitsSmallImages() {

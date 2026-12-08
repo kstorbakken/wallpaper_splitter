@@ -397,6 +397,16 @@ OperationResult OutputService::exportCrops(const QImage &image,
     return exportArtifacts(artifacts, sourceName, options);
 }
 
+OperationResult OutputService::exportCrops(const QList<CropArtifact> &artifacts,
+                                           const QString &sourceName,
+                                           const ExportOptions &options) {
+    if (artifacts.isEmpty()) {
+        return OperationResult::failure(OperationError::ImageLayout,
+                                        QObject::tr("No screens are available to crop."));
+    }
+    return exportArtifacts(artifacts, sourceName, options);
+}
+
 OperationResult OutputService::exportCrops(const QStringList &cropPaths,
                                            const QList<ScreenCrop> &screens,
                                            const QString &sourceName,
@@ -676,7 +686,6 @@ OperationResult DBusPlasmaApplicator::apply(const QList<ScreenCrop> &screens,
     if (!previewActivity.isEmpty()) {
         const QString activity = QString::fromUtf8(QJsonDocument(QJsonArray{previewActivity}).toJson(QJsonDocument::Compact));
         script.prepend(QStringLiteral("if (currentActivity() !== (%1)[0]) throw new Error('The active activity changed. Start preview again.');\n").arg(activity));
-        previewActivity.clear();
     }
     message.setArguments({script});
     const QDBusMessage reply = QDBusConnection::sessionBus().call(message);
@@ -841,6 +850,7 @@ OperationResult DBusPlasmaApplicator::restoreWallpaper(const QJsonArray &snapsho
     bool valid = false;
     if (output.toInt(&valid) != snapshot.size() || !valid)
         return OperationResult::failure(OperationError::Plasma,
-                QObject::tr("Some desktops could not be restored. Reconnect any removed monitors and retry End Preview."));
+                QObject::tr("Some desktops could not be restored. Reconnect any removed monitors and try ending the preview again."));
+    previewActivity.clear();
     return OperationResult::ok();
 }

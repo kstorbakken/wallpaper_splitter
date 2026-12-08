@@ -8,6 +8,7 @@
 #include <QHeaderView>
 #include <QLabel>
 #include <QMessageBox>
+#include <QPainter>
 #include <QPushButton>
 #include <QStyle>
 #include <QSignalBlocker>
@@ -17,9 +18,38 @@
 #include <algorithm>
 #include <cmath>
 
+namespace {
+QBrush makeCalibrationGrid() {
+    constexpr int tileSize = 400;
+    constexpr int pixelsPerMillimeter = 4;
+    QImage tile(tileSize, tileSize, QImage::Format_RGB32);
+    tile.fill(QColor("#131c28"));
+    QPainter painter(&tile);
+    for (int millimeters = 0; millimeters <= 100; millimeters += 10) {
+        const int offset = millimeters * pixelsPerMillimeter;
+        const bool major = millimeters % 50 == 0;
+        painter.setPen(QPen(major ? QColor("#60ccdf") : QColor("#384f65"), major ? 4 : 2));
+        painter.drawLine(offset, 0, offset, tileSize);
+        painter.drawLine(0, offset, tileSize, offset);
+    }
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(QPen(QColor("#ffbd66"), 5));
+    painter.drawLine(0, 0, tileSize, tileSize);
+    // Paint the parts of the neighboring diagonals that cross the tile edges.
+    painter.drawLine(-tileSize, 0, tileSize, tileSize * 2);
+    painter.drawLine(0, -tileSize, tileSize * 2, tileSize);
+    painter.end();
+    QBrush grid(tile);
+    const qreal millimetersPerPixel = 1.0 / pixelsPerMillimeter;
+    grid.setTransform(QTransform::fromScale(millimetersPerPixel, millimetersPerPixel));
+    return grid;
+}
+}
+
 MonitorsDialog::MonitorsDialog(const QList<MonitorInfo> &monitors,
-        const MonitorPreferences &preferences, QWidget *parent)
-    : QDialog(parent), monitors(monitors), saved(preferences) {
+        const MonitorPreferences &preferences, PlasmaApplicator &applicator, QWidget *parent)
+    : QDialog(parent), monitors(monitors), saved(preferences), calibration(applicator),
+      calibrationGrid(makeCalibrationGrid()) {
     setWindowTitle(tr("Monitor Sizes and Positions"));
     resize(960, 620);
     auto *layout = new QVBoxLayout(this);
@@ -84,16 +114,36 @@ MonitorsDialog::MonitorsDialog(const QList<MonitorInfo> &monitors,
         connect(row.left, &QDoubleSpinBox::valueChanged, this, [this] { updatePreview(); });
         connect(row.top, &QDoubleSpinBox::valueChanged, this, [this] { updatePreview(); });
     }
-    auto *arrangeButton = new QPushButton(tr("Arrange left to right, top aligned"), this);
+    auto *arrangeButton = new QPushButton(tr("Reset Monitor Positions"), this);
     arrangeButton->setObjectName("arrangeMonitors");
+    arrangeButton->setAutoDefault(false);
+    arrangeButton->setToolTip(tr("Set Left and Top to arrange monitors in a row with their tops aligned and no gaps."));
     connect(arrangeButton, &QPushButton::clicked, this, &MonitorsDialog::arrange);
-    layout->addWidget(arrangeButton);
+    auto *actions = new QHBoxLayout;
+    actions->addWidget(arrangeButton);
+    calibrationButton = new QPushButton(this);
+    calibrationButton->setObjectName("calibrationWallpaper");
+    calibrationButton->setAutoDefault(false);
+    connect(calibrationButton, &QPushButton::clicked, this, &MonitorsDialog::showCalibration);
+    actions->addWidget(calibrationButton);
+    endCalibrationButton = new QPushButton(tr("End Calibration"), this);
+    endCalibrationButton->setObjectName("endCalibration");
+    endCalibrationButton->setAutoDefault(false);
+    connect(endCalibrationButton, &QPushButton::clicked, this, &MonitorsDialog::endCalibration);
+    actions->addWidget(endCalibrationButton);
+    actions->addStretch();
+    layout->addLayout(actions);
+    calibrationHelp = new QLabel(this);
+    calibrationHelp->setWordWrap(true);
+    layout->addWidget(calibrationHelp);
+    connect(enabled, &QCheckBox::toggled, this, &MonitorsDialog::updateCalibrationControls);
+    updateCalibrationControls();
     preview = new QGraphicsView(this);
     preview->setScene(new QGraphicsScene(preview));
     preview->setMinimumHeight(180);
     preview->setInteractive(false);
     layout->addWidget(preview, 1);
-    auto *note = new QLabel(tr("These settings affect Wallpaper Splitter only. Your Plasma display settings stay the same."), this);
+    auto *note = new QLabel(tr("These measurements control how Wallpaper Splitter crops images for each monitor."), this);
     note->setWordWrap(true);
     layout->addWidget(note);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
@@ -112,9 +162,12 @@ MonitorsDialog::MonitorsDialog(const QList<MonitorInfo> &monitors,
             "<ol><li>Enable <b>Use physical monitor sizes</b>.</li>"
             "<li>Enter each panel's diagonal, or measure its visible width and height (excluding the frame). "
             "Equal diagonals give equal dimensions only when the aspect ratios match.</li>"
-            "<li>For side-by-side monitors, click <b>Arrange left to right, top aligned</b>.</li>"
+            "<li>For side-by-side monitors, <b>Reset Monitor Positions</b> sets their tops to 0 "
+            "and places them in a row with no gaps.</li>"
             "<li>Adjust <b>Left</b> and <b>Top</b> to match your desk. "
             "These are positions in millimeters, measured from a common origin.</li>"
+            "<li>Use <b>Show Calibration Wallpaper</b> to check the grid and diagonal guides across the "
+            "bezels. After editing, click <b>Update Calibration Wallpaper</b> to see the changes on your desktop.</li>"
             "<li>Click <b>OK</b>, review the crop overlay, then apply the wallpaper.</li></ol>"
             "<b>Bezel gaps and uneven heights</b>"
             "<p>If the left panel is 600 mm wide and the gap between visible panels is 12 mm, "
@@ -150,6 +203,7 @@ void MonitorsDialog::arrange() {
     });
     double left = 0;
     for (int i : order) {
+        const QSignalBlocker blockLeft(rows[i].left), blockTop(rows[i].top);
         rows[i].left->setValue(left);
         rows[i].top->setValue(0);
         left += rows[i].width->value();
@@ -157,21 +211,103 @@ void MonitorsDialog::arrange() {
     updatePreview();
 }
 
+QRectF MonitorsDialog::panelRect(int index) const {
+    const auto &row = rows[index];
+    return {row.left->value(), row.top->value(), row.width->value(), row.height->value()};
+}
+
+QString MonitorsDialog::panelLabel(int index) const {
+    return QString::number(index + 1) + "  " + monitors[index].name;
+}
+
+void MonitorsDialog::showCalibration() {
+    QList<CropArtifact> artifacts;
+    for (int i = 0; i < monitors.size(); ++i) {
+        const auto &monitor = monitors[i];
+        QSize size = monitor.desktopGeometry.size();
+        if (qMax(size.width(), size.height()) > 1920) size.scale(1920, 1920, Qt::KeepAspectRatio);
+        QImage image(size, QImage::Format_RGB32);
+        if (image.isNull()) {
+            QMessageBox::warning(this, tr("Calibration Wallpaper"), tr("Could not create a calibration image."));
+            return;
+        }
+        const QRectF panel = panelRect(i);
+        QPainter painter(&image);
+        painter.save();
+        // Use a shared millimeter origin so neighboring guides match through bezel gaps.
+        painter.scale(image.width() / panel.width(), image.height() / panel.height());
+        painter.translate(-panel.x(), -panel.y());
+        painter.fillRect(panel, calibrationGrid);
+        painter.restore();
+
+        if (qMin(size.width(), size.height()) >= 48) {
+            auto font = painter.font();
+            font.setPixelSize(qBound(12, qMin(size.width(), size.height()) / 20, 36));
+            painter.setFont(font);
+            const QString label = painter.fontMetrics().elidedText(panelLabel(i), Qt::ElideRight, size.width() - 24);
+            QRect labelRect = painter.fontMetrics().boundingRect(label).adjusted(-10, -6, 10, 6);
+            labelRect.moveCenter(image.rect().center());
+            painter.fillRect(labelRect, QColor("#131c28"));
+            painter.setPen(Qt::white);
+            painter.drawText(labelRect, Qt::AlignCenter, label);
+        }
+        painter.end();
+        artifacts.append({{monitor.name, i + 1, monitor.desktopGeometry, image.rect()}, image, {}, {}});
+    }
+    const auto result = calibration.showCrops(artifacts);
+    updateCalibrationControls();
+    updatePreview();
+    if (!result.success) QMessageBox::warning(this, tr("Calibration Wallpaper"), result.message);
+}
+
+bool MonitorsDialog::endCalibration() {
+    const auto result = calibration.finish();
+    if (!result.success) {
+        QMessageBox::warning(this, tr("Calibration Wallpaper"), result.message);
+        return false;
+    }
+    updateCalibrationControls();
+    updatePreview();
+    return true;
+}
+
+void MonitorsDialog::updateCalibrationControls() {
+    const bool active = calibration.active();
+    calibrationButton->setText(active ? tr("Update Calibration Wallpaper") : tr("Show Calibration Wallpaper"));
+    calibrationButton->setEnabled(enabled->isChecked() && !monitors.isEmpty());
+    endCalibrationButton->setVisible(active);
+    if (active && enabled->isChecked()) {
+        calibrationHelp->setText(tr("Check the guides across the bezels. Click Update Calibration Wallpaper after editing. "
+                                    "End Calibration or close this dialog to restore your wallpaper."));
+    } else if (active) {
+        calibrationHelp->setText(tr("Re-enable physical monitor sizes to update the guides. "
+                                    "End Calibration or close this dialog to restore your wallpaper."));
+    } else {
+        calibrationHelp->setText(enabled->isChecked()
+            ? tr("Show a temporary desktop wallpaper with a 10 mm grid and diagonal alignment guides.")
+            : tr("Enable physical monitor sizes to use the calibration wallpaper."));
+    }
+}
+
 void MonitorsDialog::updatePreview() {
     auto *scene = preview->scene();
     scene->clear();
     for (int i = 0; i < rows.size(); ++i) {
-        const auto &row = rows[i];
-        const QRectF rect(row.left->value(), row.top->value(), row.width->value(), row.height->value());
+        const QRectF rect = panelRect(i);
         const QColor color = QColor::fromHsv((i * 75 + 200) % 360, 90, 200);
-        scene->addRect(rect, QPen(palette().text().color()), QBrush(color));
-        auto *label = scene->addText(QString::number(i + 1) + "  " + monitors[i].name);
-        label->setDefaultTextColor(Qt::black);
+        const bool active = calibration.active();
+        scene->addRect(rect, QPen(palette().text().color()), active ? calibrationGrid : QBrush(color));
+        auto *label = scene->addText(panelLabel(i));
+        label->setDefaultTextColor(active ? Qt::white : Qt::black);
         label->setScale(qMin(1.0, rect.width() / qMax(1.0, label->boundingRect().width())));
         label->setPos(rect.center() - label->boundingRect().center() * label->scale());
     }
     scene->setSceneRect(scene->itemsBoundingRect());
     preview->fitInView(scene->sceneRect(), Qt::KeepAspectRatio);
+}
+
+void MonitorsDialog::done(int result) {
+    if (!calibration.active() || endCalibration()) QDialog::done(result);
 }
 
 void MonitorsDialog::resizeEvent(QResizeEvent *event) {
