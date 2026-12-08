@@ -22,6 +22,7 @@ public:
     void constrainToParent();
     QRectF layoutBounds() const;
     void fitAsLargeAsPossible();
+    void fitWithin(const QRectF &target);
 
 private:
     ScalingMode scalingMode = ScalingMode::none;

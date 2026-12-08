@@ -228,7 +228,8 @@ int main(int argc, char *argv[]) {
     if (parser.isSet(QStringLiteral("apply"))) {
         DBusPlasmaApplicator applicator;
         result = OutputService::applyManaged(image, originalSize, screens, imageFile.fileName(),
-                                             imageFile.absoluteFilePath(), applicator);
+                                             imageFile.absoluteFilePath(), applicator, {},
+                                             parser.isSet(QStringLiteral("fill-panorama")) ? image.size() : QSize());
     } else {
         const UserPreferences preferences = AppSettings::load();
         QString directory = parser.value(QStringLiteral("destination"));

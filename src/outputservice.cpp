@@ -1,4 +1,5 @@
 #include "outputservice.h"
+#include "setlibrary.h"
 #include "wallpaperpreview.h"
 #include <QLockFile>
 
@@ -13,6 +14,7 @@
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QScopeGuard>
 #include <QStandardPaths>
 #include <QSet>
 #include <QSettings>
@@ -280,6 +282,7 @@ QJsonObject managedManifest(const QString &setId, const QString &createdAt,
                             const QString &status, const QString &error,
                             const QString &sourceName, const QString &sourcePath,
                             const QSize &originalSize, const QSize &renderedSize,
+                            const QSize &panoramaSize,
                             const QList<CropArtifact> &artifacts,
                             const QStringList &relativePaths) {
     QJsonArray crops;
@@ -301,10 +304,16 @@ QJsonObject managedManifest(const QString &setId, const QString &createdAt,
             {QStringLiteral("sourceName"), sourceName},
             {QStringLiteral("originalSize"), sizeJson(originalSize)},
             {QStringLiteral("renderedSize"), sizeJson(renderedSize)},
+            {QStringLiteral("panoramaSize"), panoramaSize.isEmpty() ? QJsonValue::Null : QJsonValue(sizeJson(panoramaSize))},
             {QStringLiteral("crops"), crops}};
     if (!sourcePath.isEmpty()) manifest.insert(QStringLiteral("sourcePath"), sourcePath);
     if (!error.isEmpty()) manifest.insert(QStringLiteral("error"), error);
     return manifest;
+}
+
+QString idFromBytes(const QByteArray &identity) {
+    return QStringLiteral("set-") + QString::fromLatin1(
+        QCryptographicHash::hash(identity, QCryptographicHash::Sha256).toHex().left(32));
 }
 
 QString managedSetId(const QSize &originalSize, const QSize &renderedSize,
@@ -321,10 +330,13 @@ QString managedSetId(const QSize &originalSize, const QSize &renderedSize,
             {QStringLiteral("originalSize"), sizeJson(originalSize)},
             {QStringLiteral("renderedSize"), sizeJson(renderedSize)},
             {QStringLiteral("crops"), crops}};
-    const QByteArray digest = QCryptographicHash::hash(
-            QJsonDocument(identity).toJson(QJsonDocument::Compact),
-            QCryptographicHash::Sha256).toHex();
-    return QStringLiteral("set-") + QString::fromLatin1(digest.left(32));
+    return idFromBytes(QJsonDocument(identity).toJson(QJsonDocument::Compact));
+}
+
+QJsonObject readManagedManifest(const QDir &root, const QString &id) {
+    QFile file(root.filePath(id + QStringLiteral("/manifest.json")));
+    if (!file.open(QIODevice::ReadOnly)) return {};
+    return QJsonDocument::fromJson(file.readAll()).object();
 }
 }
 
@@ -397,6 +409,16 @@ OperationResult OutputService::exportCrops(const QImage &image,
     return exportArtifacts(artifacts, sourceName, options);
 }
 
+OperationResult OutputService::exportCrops(const QList<CropArtifact> &artifacts,
+                                           const QString &sourceName,
+                                           const ExportOptions &options) {
+    if (artifacts.isEmpty()) {
+        return OperationResult::failure(OperationError::ImageLayout,
+                                        QObject::tr("No screens are available to crop."));
+    }
+    return exportArtifacts(artifacts, sourceName, options);
+}
+
 OperationResult OutputService::exportCrops(const QStringList &cropPaths,
                                            const QList<ScreenCrop> &screens,
                                            const QString &sourceName,
@@ -433,34 +455,43 @@ OperationResult OutputService::applyManaged(const QImage &image,
                                             const QString &sourceName,
                                             const QString &sourcePath,
                                             PlasmaApplicator &applicator,
-                                            const QString &managedRoot) {
+                                            const QString &managedRoot, const QSize &panoramaSize) {
     QDir().mkpath(QFileInfo(WallpaperPreview::lockPath()).absolutePath());
     QLockFile previewLock(WallpaperPreview::lockPath());
     previewLock.setStaleLockTime(0);
     if (!previewLock.tryLock()) return OperationResult::failure(OperationError::Collision,
             QObject::tr("End the current preview before applying a wallpaper."));
     return writeManaged(image, originalSize, screens, sourceName, sourcePath, &applicator,
-                        managedRoot, OutputFormat::Automatic, 90);
+                        managedRoot, OutputFormat::Automatic, 90, panoramaSize);
 }
 
 OperationResult OutputService::saveManaged(const QImage &image, const QSize &originalSize,
                                            const QList<ScreenCrop> &screens, const QString &sourceName,
                                            const QString &sourcePath, const QString &managedRoot,
-                                           OutputFormat format, int jpegQuality) {
+                                           OutputFormat format, int jpegQuality, const QSize &panoramaSize) {
     return writeManaged(image, originalSize, screens, sourceName, sourcePath, nullptr,
-                        managedRoot, format, jpegQuality);
+                        managedRoot, format, jpegQuality, panoramaSize);
+}
+
+OperationResult OutputService::replaceManaged(const WallpaperSet &set, const QImage &image, const QSize &originalSize,
+                                               const QList<ScreenCrop> &screens, const QString &sourcePath,
+                                               OutputFormat format, int jpegQuality, const QSize &panoramaSize) {
+    const QString sourceName = sourcePath.isEmpty() ? set.manifest.value("sourceName").toString(set.name)
+                                                    : QFileInfo(sourcePath).fileName();
+    return writeManaged(image, originalSize, screens, sourceName, sourcePath, nullptr,
+                        QFileInfo(set.directory).absolutePath(), format, jpegQuality, panoramaSize, &set);
 }
 
 OperationResult OutputService::writeManaged(const QImage &image, const QSize &originalSize,
                                             const QList<ScreenCrop> &screens, const QString &sourceName,
                                             const QString &sourcePath, PlasmaApplicator *applicator,
                                             const QString &managedRoot, OutputFormat requestedFormat,
-                                            int jpegQuality) {
+                                            int jpegQuality, const QSize &panoramaSize, const WallpaperSet *replacement) {
     QList<CropArtifact> artifacts;
     OperationResult result = createCrops(image, screens, &artifacts);
     if (!result.success) return result;
 
-    const QString setId = managedSetId(originalSize, image.size(), artifacts);
+    const QString contentId = managedSetId(originalSize, image.size(), artifacts);
     const QString setsRoot = managedRoot.isEmpty() ? defaultManagedRoot() : managedRoot;
     if (!QDir().mkpath(setsRoot))
         return OperationResult::failure(OperationError::FileSystem,
@@ -469,7 +500,50 @@ OperationResult OutputService::writeManaged(const QImage &image, const QSize &or
     lock.setStaleLockTime(0);
     if (!lock.tryLock()) return OperationResult::failure(OperationError::Collision,
         QObject::tr("A library operation is in progress. Try again shortly."));
-    const QString setDirectory = QDir(setsRoot).filePath(setId);
+    const QDir root(setsRoot);
+    QString setId = contentId;
+    QJsonObject previous;
+    QSet<QString> oldFiles;
+    if (replacement) {
+        QSet<int> numbers;
+        QList<QRect> geometries;
+        for (const auto &artifact : artifacts) {
+            const auto &screen = artifact.screen;
+            if (screen.number < 1 || numbers.contains(screen.number)
+                || !screen.desktopGeometry.isValid() || geometries.contains(screen.desktopGeometry)) {
+                return OperationResult::failure(OperationError::ImageLayout,
+                    QObject::tr("The updated crops must map to distinct monitors."));
+            }
+            numbers.insert(screen.number);
+            geometries.append(screen.desktopGeometry);
+        }
+        setId = replacement->id;
+        WallpaperSet current;
+        result = SetLibrary(setsRoot).load(setId, &current);
+        if (!result.success) return result;
+        previous = current.manifest;
+        if (previous.value("contentId").toString(setId) != replacement->manifest.value("contentId").toString(setId)) {
+            return OperationResult::failure(OperationError::Collision,
+                QObject::tr("This set was updated after you opened it. Reopen it from the library to replace it."));
+        }
+        for (const auto &path : current.paths + current.retiredPaths) {
+            const QString name = QFileInfo(path).fileName();
+            if (!SetLibrary::isManagedCropFileName(name)) {
+                return OperationResult::failure(OperationError::FileSystem,
+                    QObject::tr("The original set contains a crop with an unrecognized filename."));
+            }
+            oldFiles.insert(name);
+        }
+    } else {
+        // An in-place update may have kept the original content's identifier.
+        // A normal save must never replace that entry with its former contents.
+        for (int revision = 1; ; ++revision) {
+            previous = readManagedManifest(root, setId);
+            if (previous.isEmpty() || previous.value("contentId").toString(setId) == contentId) break;
+            setId = idFromBytes(contentId.toLatin1() + '-' + QByteArray::number(revision));
+        }
+    }
+    const QString setDirectory = root.filePath(setId);
     if (!QDir().mkpath(setDirectory)) {
         return OperationResult::failure(OperationError::FileSystem,
                                         QObject::tr("Could not create managed set directory %1.")
@@ -477,14 +551,14 @@ OperationResult OutputService::writeManaged(const QImage &image, const QSize &or
     }
 
     const QString manifestPath = QDir(setDirectory).filePath(QStringLiteral("manifest.json"));
-    QJsonObject previous;
-    QFile previousFile(manifestPath);
-    if (previousFile.open(QIODevice::ReadOnly))
-        previous = QJsonDocument::fromJson(previousFile.readAll()).object();
     const QJsonArray previousCrops = previous.value(QStringLiteral("crops")).toArray();
 
     QStringList paths;
     QStringList relativePaths;
+    QStringList newFiles;
+    auto discardUnpublishedFiles = qScopeGuard([&newFiles] {
+        for (const auto &path : newFiles) QFile::remove(path);
+    });
     for (int index = 0; index < artifacts.size(); ++index) {
         const CropArtifact &artifact = artifacts.at(index);
         OutputFormat format = requestedFormat == OutputFormat::Automatic
@@ -509,10 +583,18 @@ OperationResult OutputService::writeManaged(const QImage &image, const QSize &or
         if (!existingCrop) relative = QStringLiteral("screen-%1-%2.%3")
                 .arg(artifact.screen.number).arg(artifact.digest, extension(format));
         const QString path = QDir(setDirectory).filePath(relative);
+        const QFileInfo file(path);
+        if (replacement && (file.isSymLink() || (file.exists() && !oldFiles.contains(relative)))) {
+            return OperationResult::failure(OperationError::Collision,
+                QObject::tr("A crop filename is occupied by an unrelated file: %1").arg(path));
+        }
         // A save-only operation can find crops that Plasma is already displaying.
-        if (applicator || !existingCrop || QImage(path).size() != artifact.image.size()) {
+        const bool reuse = existingCrop || (replacement && oldFiles.contains(relative));
+        const bool newlyCreated = replacement && !file.exists();
+        if (applicator || !reuse || QImage(path).size() != artifact.image.size()) {
             result = writeImage(artifact.image, path, format, jpegQuality);
             if (!result.success) return OperationResult::failure(result.error, result.message, paths);
+            if (newlyCreated) newFiles.append(path);
         }
         relativePaths.append(relative);
         paths.append(path);
@@ -521,15 +603,34 @@ OperationResult OutputService::writeManaged(const QImage &image, const QSize &or
     const QString createdAt = previous.value("createdAt").toString(
             QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
     auto manifest = managedManifest(setId, createdAt, QStringLiteral("prepared"), {},
-                                    sourceName, sourcePath, originalSize, image.size(),
+                                    sourceName, sourcePath, originalSize, image.size(), panoramaSize,
                                     artifacts, relativePaths);
-    if (previous.contains("name")) manifest.insert("name", previous.value("name"));
-    if (!applicator) {
+    manifest.insert("contentId", contentId);
+    if (replacement) {
+        manifest.insert("name", previous.value("name").toString(previous.value("sourceName").toString(setId)));
+    } else if (previous.contains("name")) {
+        manifest.insert("name", previous.value("name"));
+    }
+    if (replacement || previous.contains("retiredCrops")) {
+        QSet<QString> retired;
+        for (const auto &value : previous.value("retiredCrops").toArray()) retired.insert(value.toString());
+        // Preserve files that a desktop or lock screen may still be using.
+        for (const auto &value : previousCrops) {
+            const QString relative = value.toObject().value("path").toString();
+            if (SetLibrary::isManagedCropFileName(relative)) retired.insert(relative);
+        }
+        for (const auto &relative : relativePaths) retired.remove(relative);
+        QStringList previousFiles(retired.cbegin(), retired.cend());
+        previousFiles.sort();
+        if (!previousFiles.isEmpty()) manifest.insert("retiredCrops", QJsonArray::fromStringList(previousFiles));
+    }
+    if (!applicator && !replacement) {
         for (const auto &key : {"status", "lastAppliedAt", "error"})
             if (previous.contains(key)) manifest.insert(key, previous.value(key));
     }
     result = writeJson(manifest, manifestPath);
     if (!result.success) return OperationResult::failure(result.error, result.message, paths, manifestPath);
+    discardUnpublishedFiles.dismiss();
 
     QList<ScreenCrop> correctedScreens;
     for (const CropArtifact &artifact : artifacts) correctedScreens.append(artifact.screen);
@@ -676,7 +777,6 @@ OperationResult DBusPlasmaApplicator::apply(const QList<ScreenCrop> &screens,
     if (!previewActivity.isEmpty()) {
         const QString activity = QString::fromUtf8(QJsonDocument(QJsonArray{previewActivity}).toJson(QJsonDocument::Compact));
         script.prepend(QStringLiteral("if (currentActivity() !== (%1)[0]) throw new Error('The active activity changed. Start preview again.');\n").arg(activity));
-        previewActivity.clear();
     }
     message.setArguments({script});
     const QDBusMessage reply = QDBusConnection::sessionBus().call(message);
@@ -841,6 +941,7 @@ OperationResult DBusPlasmaApplicator::restoreWallpaper(const QJsonArray &snapsho
     bool valid = false;
     if (output.toInt(&valid) != snapshot.size() || !valid)
         return OperationResult::failure(OperationError::Plasma,
-                QObject::tr("Some desktops could not be restored. Reconnect any removed monitors and retry End Preview."));
+                QObject::tr("Some desktops could not be restored. Reconnect any removed monitors and try ending the preview again."));
+    previewActivity.clear();
     return OperationResult::ok();
 }

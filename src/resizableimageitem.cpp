@@ -71,6 +71,7 @@ void ResizableImageItem::setScreenGroup(ScreensItem *screens) {
 }
 
 void ResizableImageItem::restoreOriginal() {
+    panoramaRenderSize = {};
     resizeSource = sourceImage;
     scaledImage = {};
     setSize(sourceImage.size());
@@ -79,6 +80,7 @@ void ResizableImageItem::restoreOriginal() {
 
 void ResizableImageItem::stretchToLayout() {
     if (screenGroup == nullptr || screenGroup->layoutBounds().isEmpty()) return;
+    panoramaRenderSize = {};
     resizeSource = sourceImage;
     scaledImage = {};
     setSize(screenGroup->layoutBounds().size().toSize());
@@ -92,11 +94,26 @@ void ResizableImageItem::fillToLayout() {
     for (const auto *rect : screenGroup->getRectangles()) layout.append(rect->rect());
     const auto rendered = MonitorLayout::renderPanorama(sourceImage, layout);
     if (rendered.isNull()) return;
+    panoramaRenderSize = rendered.size();
     resizeSource = rendered;
     scaledImage = {};
     setSize(rendered.size());
     setPos(0, 0);
     screenGroup->fitAsLargeAsPossible();
+}
+
+bool ResizableImageItem::restoreRendering(const QSize &size, const QSize &panoramaSize) {
+    if (size.isEmpty()) return false;
+    const QImage base = panoramaSize.isEmpty() ? sourceImage : MonitorLayout::renderPanoramaAtSize(sourceImage, panoramaSize);
+    if (base.isNull()) return false;
+    const QImage restored = base.size() == size ? base : base.scaled(size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    if (restored.isNull()) return false;
+    panoramaRenderSize = panoramaSize;
+    resizeSource = base;
+    scaledImage = restored;
+    setPixmap(QPixmap::fromImage(scaledImage));
+    updateHandles();
+    return true;
 }
 
 void ResizableImageItem::beginResize(Corner corner) {

@@ -4,6 +4,7 @@
 #include <QDialog>
 #include <QFileInfo>
 #include <QGraphicsItemGroup>
+#include <memory>
 
 #include "appsettings.h"
 #include "outputservice.h"
@@ -11,6 +12,7 @@
 
 class ResizableImageItem;
 class QPushButton;
+struct WallpaperSet;
 
 QT_BEGIN_NAMESPACE
 namespace Ui { class WallpaperSplitter; }
@@ -39,11 +41,14 @@ private:
     QSize originalImageSize;
     UserPreferences preferences;
     QPushButton *previewButton{};
+    QPushButton *saveUpdateButton{};
+    std::unique_ptr<WallpaperSet> replacementSet;
     enum class LayoutMode { Original, Stretch, Panorama };
     LayoutMode layoutMode{LayoutMode::Original};
     void toggleLayoutMode(LayoutMode mode);
 
     void scaleView();
+    void openImage(const QUrl &url, const WallpaperSet *set);
     void displayImage(const QImage &image);
     QList<ScreenCrop> currentScreenCrops() const;
     QString sourceName() const;
@@ -58,6 +63,7 @@ private slots:
     void applyDesktopWallpaper();
     void applyLockScreenWallpaper();
     void saveToLibrary();
+    void replaceLibrarySet();
     void exportWallpapers();
     void showSettings();
 

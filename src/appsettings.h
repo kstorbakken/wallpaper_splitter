@@ -5,6 +5,8 @@
 #include "batchsplitter.h"
 #include "monitorlayout.h"
 
+#include <optional>
+
 struct UserPreferences {
     bool closeAfterApply{true};
     QString inputDirectory;
@@ -27,6 +29,8 @@ public:
     static void reset();
     static MonitorPreferences loadMonitors();
     static void saveMonitors(const MonitorPreferences &preferences);
+    static std::optional<MonitorPreferences> loadMonitorRestorePoint();
+    static bool saveMonitorRestorePoint(const MonitorPreferences &preferences);
 };
 
 #endif

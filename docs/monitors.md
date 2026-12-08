@@ -9,10 +9,32 @@ Reported dimensions are starting values;
 verify them against your displays. If dimensions are unavailable, the dialog
 starts with a 24-inch estimate.
 
-Adjust **Left** and **Top** in millimeters to match the panels' real positions,
-including bezel gaps. Positive top offsets move a panel down. Initial positions
-follow the desktop arrangement; **Arrange left to right, top aligned** gives a
-simple side-by-side starting point. The dialog previews the physical arrangement.
+Drag a monitor in the layout preview to update **Left** and **Top** as it moves.
+Hold **Shift** while dragging to move at a quarter of the usual speed.
+Use those fields to enter exact offsets in millimeters, including bezel gaps.
+Positive top offsets move a panel down. Initial positions
+follow the desktop arrangement. **Reset Monitor Positions** places the monitors in
+desktop left-to-right order with their tops aligned and no gaps. It keeps your
+entered panel sizes. The dialog previews the physical arrangement.
+
+## Keep a copy before making changes
+
+Choose **Saved Layout → Save Current Layout** to keep a copy of the sizes and
+positions shown in the dialog. **Saved Layout → Restore Saved Layout** loads that
+copy into the dialog, even after restarting the app. Click **OK** to use the
+restored measurements. Saving again replaces the previous copy.
+
+## Check alignment on the desktop
+
+With **Use physical monitor sizes** enabled, click **Show Calibration Wallpaper**.
+The temporary wallpaper labels each screen and draws a shared 10 mm grid with
+diagonal guides. Check that the horizontal lines line up across side-by-side
+screens and that the diagonals continue naturally across the bezel gaps.
+
+Edit **Left**, **Top**, or the panel sizes, then click **Update Calibration
+Wallpaper** to see the new alignment on your desktop. **End Calibration** or
+closing the dialog restores your previous wallpaper. Use **OK** to save the
+monitor measurements.
 
 ## Example: same size, different resolutions
 
@@ -22,7 +44,7 @@ For two **27-inch, 16:9** monitors, one **1920 × 1080** and one **3840 × 2160*
    Both panels should have the same width and height. Equal diagonals only imply
    equal dimensions when the aspect ratios match; use measured visible dimensions
    if needed, excluding the frame.
-2. Click **Arrange left to right, top aligned** for a side-by-side starting point.
+2. Click **Reset Monitor Positions** for a side-by-side starting point.
 3. Adjust **Left** and **Top** to match the actual positions, as described below.
 4. Click **OK**, review the crop overlay, and apply the wallpaper.
 
@@ -40,8 +62,8 @@ wallpaper is hidden so lines continue naturally across it.
 
 If the right panel sits **10 mm higher**, set its **Top = -10**; if it sits
 **10 mm lower**, use **Top = 10**. This works for monitors with identical sizes
-and resolutions too. A wallpaper with a clear line crossing the screens can help
-you check alignment and fine-tune the measurements.
+and resolutions too. Use the calibration wallpaper to check alignment and
+fine-tune the measurements.
 
 These instructions are also available through **How to line up monitors** in
 the Monitors dialog.

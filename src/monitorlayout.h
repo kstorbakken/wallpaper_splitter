@@ -31,6 +31,7 @@ class MonitorLayout {
 public:
     // Uniformly fit and center the complete layout, including gaps, in the image.
     static QImage renderPanorama(const QImage &source, const QList<QRectF> &layout);
+    static QImage renderPanoramaAtSize(const QImage &source, const QSize &size);
     static QTransform largestFit(const QRectF &bounds, const QRectF &image);
     static QList<MonitorInfo> connectedMonitors();
     static QString identity(const QString &manufacturer, const QString &model,
