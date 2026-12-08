@@ -6,6 +6,8 @@
 #include "wallpaperpreview.h"
 class QCheckBox;
 class QDoubleSpinBox;
+class QGraphicsRectItem;
+class QGraphicsSimpleTextItem;
 class QGraphicsView;
 class QLabel;
 class QPushButton;
@@ -23,11 +25,19 @@ private:
         QDoubleSpinBox *left;
         QDoubleSpinBox *top;
     };
+    struct PreviewPanel {
+        QGraphicsRectItem *outline;
+        QGraphicsSimpleTextItem *label;
+    };
     QList<MonitorInfo> monitors;
     MonitorPreferences saved;
     QList<Editors> rows;
     QCheckBox *enabled;
     QGraphicsView *preview{};
+    QList<PreviewPanel> previewPanels;
+    int draggedPanel{-1};
+    QPointF lastDragPosition;
+    QPointF draggedTopLeft;
     WallpaperPreview calibration;
     QBrush calibrationGrid;
     QPushButton *calibrationButton{};
@@ -35,13 +45,16 @@ private:
     QLabel *calibrationHelp{};
     QRectF panelRect(int index) const;
     QString panelLabel(int index) const;
-    void updatePreview();
+    int panelAt(const QPointF &position) const;
+    void updatePreview(bool keepFraming = false);
     void arrange();
+    void restoreLayout(const MonitorPreferences &restorePoint);
     void showCalibration();
     bool endCalibration();
     void updateCalibrationControls();
 protected:
     void done(int result) override;
+    bool eventFilter(QObject *watched, QEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
 };
 #endif

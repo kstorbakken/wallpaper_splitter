@@ -9,11 +9,20 @@ Reported dimensions are starting values;
 verify them against your displays. If dimensions are unavailable, the dialog
 starts with a 24-inch estimate.
 
-Adjust **Left** and **Top** in millimeters to match the panels' real positions,
-including bezel gaps. Positive top offsets move a panel down. Initial positions
+Drag a monitor in the layout preview to update **Left** and **Top** as it moves.
+Hold **Shift** while dragging to move at a quarter of the usual speed.
+Use those fields to enter exact offsets in millimeters, including bezel gaps.
+Positive top offsets move a panel down. Initial positions
 follow the desktop arrangement. **Reset Monitor Positions** places the monitors in
 desktop left-to-right order with their tops aligned and no gaps. It keeps your
 entered panel sizes. The dialog previews the physical arrangement.
+
+## Keep a copy before making changes
+
+Choose **Saved Layout → Save Current Layout** to keep a copy of the sizes and
+positions shown in the dialog. **Saved Layout → Restore Saved Layout** loads that
+copy into the dialog, even after restarting the app. Click **OK** to use the
+restored measurements. Saving again replaces the previous copy.
 
 ## Check alignment on the desktop
 

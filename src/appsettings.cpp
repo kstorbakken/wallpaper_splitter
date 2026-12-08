@@ -104,10 +104,9 @@ void AppSettings::reset() {
     settings.remove(QStringLiteral("batch"));
 }
 
-MonitorPreferences AppSettings::loadMonitors() {
-    QSettings settings = userSettings();
+namespace {
+MonitorPreferences readMonitorPreferences(QSettings &settings) {
     MonitorPreferences preferences;
-    settings.beginGroup("monitors");
     preferences.enabled = settings.value("physicalSizing", false).toBool();
     for (const auto &id : settings.childGroups()) {
         settings.beginGroup(id);
@@ -120,9 +119,7 @@ MonitorPreferences AppSettings::loadMonitors() {
     return preferences;
 }
 
-void AppSettings::saveMonitors(const MonitorPreferences &preferences) {
-    QSettings settings = userSettings();
-    settings.beginGroup("monitors");
+void writeMonitorPreferences(QSettings &settings, const MonitorPreferences &preferences) {
     settings.setValue("physicalSizing", preferences.enabled);
     for (auto it = preferences.measurements.cbegin(); it != preferences.measurements.cend(); ++it) {
         settings.beginGroup(it.key());
@@ -131,4 +128,33 @@ void AppSettings::saveMonitors(const MonitorPreferences &preferences) {
         settings.setValue("portrait", it->portrait);
         settings.endGroup();
     }
+}
+}
+
+MonitorPreferences AppSettings::loadMonitors() {
+    QSettings settings = userSettings();
+    settings.beginGroup("monitors");
+    return readMonitorPreferences(settings);
+}
+
+void AppSettings::saveMonitors(const MonitorPreferences &preferences) {
+    QSettings settings = userSettings();
+    settings.beginGroup("monitors");
+    writeMonitorPreferences(settings, preferences);
+}
+
+std::optional<MonitorPreferences> AppSettings::loadMonitorRestorePoint() {
+    QSettings settings = userSettings();
+    settings.beginGroup("monitorRestorePoint");
+    if (!settings.contains("physicalSizing")) return std::nullopt;
+    return readMonitorPreferences(settings);
+}
+
+bool AppSettings::saveMonitorRestorePoint(const MonitorPreferences &preferences) {
+    QSettings settings = userSettings();
+    settings.beginGroup("monitorRestorePoint");
+    settings.remove(QString());
+    writeMonitorPreferences(settings, preferences);
+    settings.sync();
+    return settings.status() == QSettings::NoError;
 }

@@ -150,6 +150,8 @@ private slots:
     void physicalMeasurementsHandleRotationAndInvalidData();
     void physicalMeasurementsPersistSeparately();
     void physicalDialogEditsDimensionsAndAlignment();
+    void physicalDialogDragsMonitorPositions();
+    void physicalDialogSavesAndRestoresLayout();
     void physicalDialogCalibratesAndRestoresWallpaper();
     void physicalLayoutFitsSmallImages();
     void commandLineUsesPhysicalMeasurements();
@@ -1787,6 +1789,109 @@ void SplitImageTest::physicalDialogEditsDimensionsAndAlignment() {
     QCOMPARE(edited.measurements["b"].position, QPointF(550, 0));
     QCOMPARE(edited.measurements["a"].millimeters.width(), 550.0);
     QVERIFY(edited.measurements.contains("disconnected"));
+}
+
+void SplitImageTest::physicalDialogDragsMonitorPositions() {
+    const QList<MonitorInfo> monitors{{"a", "DP-1", QRect(-1920, 0, 1920, 1080), {600, 340}},
+                                     {"b", "DP-2", QRect(0, 0, 1920, 1080), {600, 340}}};
+    MonitorPreferences saved;
+    saved.enabled = true;
+    saved.measurements.insert("a", {{600, 340}, {-600, -15}, false});
+    const QPointF initialPosition(5, 10);
+    saved.measurements.insert("b", {{600, 340}, initialPosition, false});
+    FakePlasmaApplicator plasma(true);
+    MonitorsDialog dialog(monitors, saved, plasma);
+    dialog.show();
+    QApplication::processEvents();
+
+    auto *view = dialog.findChild<QGraphicsView *>("monitorLayoutPreview");
+    auto *table = dialog.findChild<QTableWidget *>();
+    auto *left = qobject_cast<QDoubleSpinBox *>(table->cellWidget(1, 4));
+    auto *top = qobject_cast<QDoubleSpinBox *>(table->cellWidget(1, 5));
+    auto *viewport = view->viewport();
+    const auto initialTransform = view->viewportTransform();
+    const QPoint start = view->mapFromScene(initialPosition + QPointF(300, 170));
+    const QPoint normalEnd = start + QPoint(-20, -8);
+    const QPoint fineEnd = normalEnd + QPoint(13, -12);
+    const QPointF expected = initialPosition + view->mapToScene(normalEnd) - view->mapToScene(start);
+    const QPointF fineExpected = expected + (view->mapToScene(fineEnd) - view->mapToScene(normalEnd)) / 4;
+    const auto move = [viewport](const QPoint &position, Qt::MouseButtons buttons,
+                                Qt::KeyboardModifiers modifiers = Qt::NoModifier) {
+        QMouseEvent event(QEvent::MouseMove, QPointF(position), QPointF(viewport->mapToGlobal(position)),
+                          Qt::NoButton, buttons, modifiers);
+        QApplication::sendEvent(viewport, &event);
+    };
+
+    QTest::mousePress(viewport, Qt::LeftButton, Qt::NoModifier, start);
+    QCOMPARE(viewport->cursor().shape(), Qt::ClosedHandCursor);
+    QCOMPARE(QPointF(left->value(), top->value()), initialPosition);
+    move(normalEnd, Qt::LeftButton);
+    QVERIFY(qAbs(left->value() - expected.x()) < 0.06);
+    QVERIFY(qAbs(top->value() - expected.y()) < 0.06);
+    QCOMPARE(view->viewportTransform(), initialTransform);
+    move(fineEnd, Qt::LeftButton, Qt::ShiftModifier);
+    QVERIFY(qAbs(left->value() - fineExpected.x()) < 0.06);
+    QVERIFY(qAbs(top->value() - fineExpected.y()) < 0.06);
+    QTest::mouseRelease(viewport, Qt::LeftButton, Qt::ShiftModifier, fineEnd);
+    QCOMPARE(view->viewportTransform(), initialTransform);
+
+    const auto edited = dialog.preferences();
+    QCOMPARE(edited.measurements["b"].position, QPointF(left->value(), top->value()));
+    QCOMPARE(edited.measurements["b"].millimeters, saved.measurements["b"].millimeters);
+    QCOMPARE(edited.measurements["a"].position, saved.measurements["a"].position);
+    move(fineEnd + QPoint(30, 15), Qt::NoButton);
+    QCOMPARE(dialog.preferences().measurements["b"].position, edited.measurements["b"].position);
+
+    const QPoint nextStart = view->mapFromScene(edited.measurements["b"].position + QPointF(300, 170));
+    const QPoint farRight(viewport->width() - 4, nextStart.y());
+    QTest::mousePress(viewport, Qt::LeftButton, Qt::NoModifier, nextStart);
+    move(farRight, Qt::LeftButton);
+    QCOMPARE(view->viewportTransform(), initialTransform);
+    QTest::mouseRelease(viewport, Qt::LeftButton, Qt::NoModifier, farRight);
+    const auto moved = dialog.preferences().measurements["b"];
+    QVERIFY(moved.position.x() > edited.measurements["b"].position.x());
+    QVERIFY(view->mapToScene(viewport->rect()).boundingRect().contains(QRectF(moved.position, moved.millimeters)));
+}
+
+void SplitImageTest::physicalDialogSavesAndRestoresLayout() {
+    QTemporaryDir settingsDirectory;
+    QVERIFY(settingsDirectory.isValid());
+    QSettings::setPath(QSettings::NativeFormat, QSettings::UserScope, settingsDirectory.path());
+    const MonitorInfo first{"a", "DP-1", QRect(0, 0, 1920, 1080), {600, 340}};
+    MonitorPreferences current;
+    current.enabled = true;
+    current.measurements.insert("a", {{600, 340}, {12, -7}, false});
+    AppSettings::saveMonitors(current);
+    FakePlasmaApplicator plasma(true);
+    {
+        MonitorsDialog dialog({first}, AppSettings::loadMonitors(), plasma);
+        auto *restore = dialog.findChild<QAction *>("restoreMonitorLayout");
+        QVERIFY(!restore->isEnabled());
+        dialog.findChild<QDoubleSpinBox *>("width-0")->setValue(620);
+        dialog.findChild<QAction *>("saveMonitorLayout")->trigger();
+        QVERIFY(restore->isEnabled());
+        QCOMPARE(AppSettings::loadMonitors().measurements["a"].millimeters, QSizeF(600, 340));
+        dialog.reject();
+    }
+
+    current.enabled = false;
+    current.measurements.insert("a", {{500, 300}, {50, 40}, false});
+    current.measurements.insert("b", {{540, 310}, {620, 5}, false});
+    AppSettings::saveMonitors(current);
+    const MonitorInfo rotated{"a", "DP-1", QRect(0, 0, 1080, 1920), {340, 600}};
+    const MonitorInfo added{"b", "DP-2", QRect(1080, 0, 1920, 1080), {540, 310}};
+    MonitorsDialog reopened({rotated, added}, AppSettings::loadMonitors(), plasma);
+    auto *restore = reopened.findChild<QAction *>("restoreMonitorLayout");
+    QVERIFY(restore->isEnabled());
+    restore->trigger();
+    const auto restored = reopened.preferences();
+    QVERIFY(restored.enabled);
+    QCOMPARE(restored.measurements["a"].millimeters, QSizeF(340, 620));
+    QCOMPARE(restored.measurements["a"].position, QPointF(12, -7));
+    QCOMPARE(restored.measurements["b"].position, current.measurements["b"].position);
+    QCOMPARE(restored.measurements["b"].millimeters, current.measurements["b"].millimeters);
+    QVERIFY(!AppSettings::loadMonitors().enabled);
+    QCOMPARE(AppSettings::loadMonitors().measurements["a"].position, QPointF(50, 40));
 }
 
 void SplitImageTest::physicalDialogCalibratesAndRestoresWallpaper() {

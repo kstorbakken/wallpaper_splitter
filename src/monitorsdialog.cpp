@@ -1,13 +1,16 @@
 #include "monitorsdialog.h"
+#include "appsettings.h"
 #include <QCheckBox>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
 #include <QGraphicsView>
 #include <QGraphicsScene>
-#include <QGraphicsTextItem>
+#include <QGraphicsItem>
 #include <QHeaderView>
 #include <QLabel>
+#include <QMenu>
 #include <QMessageBox>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPushButton>
 #include <QStyle>
@@ -51,6 +54,7 @@ MonitorsDialog::MonitorsDialog(const QList<MonitorInfo> &monitors,
     : QDialog(parent), monitors(monitors), saved(preferences), calibration(applicator),
       calibrationGrid(makeCalibrationGrid()) {
     setWindowTitle(tr("Monitor Sizes and Positions"));
+    setWindowFlag(Qt::WindowMaximizeButtonHint);
     resize(960, 620);
     auto *layout = new QVBoxLayout(this);
     enabled = new QCheckBox(tr("Use physical monitor sizes"), this);
@@ -114,6 +118,10 @@ MonitorsDialog::MonitorsDialog(const QList<MonitorInfo> &monitors,
         connect(row.left, &QDoubleSpinBox::valueChanged, this, [this] { updatePreview(); });
         connect(row.top, &QDoubleSpinBox::valueChanged, this, [this] { updatePreview(); });
     }
+    // Give the preview the space below the populated rows. Larger tables can scroll.
+    int tableHeight = table->horizontalHeader()->sizeHint().height() + 2 * table->frameWidth();
+    for (int i = 0; i < qMin(table->rowCount(), 5); ++i) tableHeight += table->rowHeight(i);
+    table->setMaximumHeight(tableHeight);
     auto *arrangeButton = new QPushButton(tr("Reset Monitor Positions"), this);
     arrangeButton->setObjectName("arrangeMonitors");
     arrangeButton->setAutoDefault(false);
@@ -121,6 +129,30 @@ MonitorsDialog::MonitorsDialog(const QList<MonitorInfo> &monitors,
     connect(arrangeButton, &QPushButton::clicked, this, &MonitorsDialog::arrange);
     auto *actions = new QHBoxLayout;
     actions->addWidget(arrangeButton);
+    auto *savedLayout = new QPushButton(tr("Saved Layout"), this);
+    savedLayout->setAutoDefault(false);
+    savedLayout->setToolTip(tr("Save or restore a separate copy of the monitor measurements."));
+    auto *savedLayoutMenu = new QMenu(savedLayout);
+    savedLayout->setMenu(savedLayoutMenu);
+    auto *saveLayoutAction = savedLayoutMenu->addAction(tr("Save Current Layout"));
+    saveLayoutAction->setObjectName("saveMonitorLayout");
+    auto *restoreLayoutAction = savedLayoutMenu->addAction(tr("Restore Saved Layout"));
+    restoreLayoutAction->setObjectName("restoreMonitorLayout");
+    restoreLayoutAction->setEnabled(AppSettings::loadMonitorRestorePoint().has_value());
+    connect(savedLayoutMenu, &QMenu::aboutToShow, this, [restoreLayoutAction] {
+        restoreLayoutAction->setEnabled(AppSettings::loadMonitorRestorePoint().has_value());
+    });
+    connect(saveLayoutAction, &QAction::triggered, this, [this, restoreLayoutAction] {
+        if (AppSettings::saveMonitorRestorePoint(this->preferences())) {
+            restoreLayoutAction->setEnabled(true);
+        } else {
+            QMessageBox::warning(this, tr("Saved Layout"), tr("Could not save the monitor layout."));
+        }
+    });
+    connect(restoreLayoutAction, &QAction::triggered, this, [this] {
+        if (const auto restorePoint = AppSettings::loadMonitorRestorePoint()) restoreLayout(*restorePoint);
+    });
+    actions->addWidget(savedLayout);
     calibrationButton = new QPushButton(this);
     calibrationButton->setObjectName("calibrationWallpaper");
     calibrationButton->setAutoDefault(false);
@@ -139,11 +171,21 @@ MonitorsDialog::MonitorsDialog(const QList<MonitorInfo> &monitors,
     connect(enabled, &QCheckBox::toggled, this, &MonitorsDialog::updateCalibrationControls);
     updateCalibrationControls();
     preview = new QGraphicsView(this);
+    preview->setObjectName("monitorLayoutPreview");
     preview->setScene(new QGraphicsScene(preview));
     preview->setMinimumHeight(180);
     preview->setInteractive(false);
+    preview->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    preview->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    preview->viewport()->setMouseTracking(true);
+    preview->viewport()->installEventFilter(this);
+    for (int i = 0; i < rows.size(); ++i) {
+        auto *outline = preview->scene()->addRect(panelRect(i));
+        auto *label = new QGraphicsSimpleTextItem(panelLabel(i), outline);
+        previewPanels.append({outline, label});
+    }
     layout->addWidget(preview, 1);
-    auto *note = new QLabel(tr("These measurements control how Wallpaper Splitter crops images for each monitor."), this);
+    auto *note = new QLabel(tr("Drag a monitor to adjust Left and Top. Hold Shift while dragging for finer movement."), this);
     note->setWordWrap(true);
     layout->addWidget(note);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
@@ -160,11 +202,13 @@ MonitorsDialog::MonitorsDialog(const QList<MonitorInfo> &monitors,
             "enter 27 inches for both. Their wallpaper areas will be the same physical size, "
             "so objects stay the same size as they cross between screens.</p>"
             "<ol><li>Enable <b>Use physical monitor sizes</b>.</li>"
+            "<li>To keep a copy before experimenting, choose <b>Saved Layout → Save Current Layout</b>.</li>"
             "<li>Enter each panel's diagonal, or measure its visible width and height (excluding the frame). "
             "Equal diagonals give equal dimensions only when the aspect ratios match.</li>"
             "<li>For side-by-side monitors, <b>Reset Monitor Positions</b> sets their tops to 0 "
             "and places them in a row with no gaps.</li>"
-            "<li>Adjust <b>Left</b> and <b>Top</b> to match your desk. "
+            "<li>Drag the monitors or edit <b>Left</b> and <b>Top</b> to match your desk. "
+            "Hold <b>Shift</b> while dragging for finer movement. "
             "These are positions in millimeters, measured from a common origin.</li>"
             "<li>Use <b>Show Calibration Wallpaper</b> to check the grid and diagonal guides across the "
             "bezels. After editing, click <b>Update Calibration Wallpaper</b> to see the changes on your desktop.</li>"
@@ -211,6 +255,28 @@ void MonitorsDialog::arrange() {
     updatePreview();
 }
 
+void MonitorsDialog::restoreLayout(const MonitorPreferences &restorePoint) {
+    saved = preferences();
+    saved.enabled = restorePoint.enabled;
+    // Keep current measurements for displays that weren't part of the saved layout.
+    for (auto it = restorePoint.measurements.cbegin(); it != restorePoint.measurements.cend(); ++it)
+        saved.measurements.insert(it.key(), it.value());
+    const auto restored = MonitorLayout::measurements(monitors, saved);
+    enabled->setChecked(saved.enabled);
+    for (int i = 0; i < rows.size(); ++i) {
+        const auto &row = rows[i];
+        const auto &measurement = restored[i];
+        const QSignalBlocker blockDiagonal(row.diagonal), blockWidth(row.width), blockHeight(row.height),
+                             blockLeft(row.left), blockTop(row.top);
+        row.width->setValue(measurement.millimeters.width());
+        row.height->setValue(measurement.millimeters.height());
+        row.diagonal->setValue(std::hypot(row.width->value(), row.height->value()) / 25.4);
+        row.left->setValue(measurement.position.x());
+        row.top->setValue(measurement.position.y());
+    }
+    updatePreview();
+}
+
 QRectF MonitorsDialog::panelRect(int index) const {
     const auto &row = rows[index];
     return {row.left->value(), row.top->value(), row.width->value(), row.height->value()};
@@ -218,6 +284,13 @@ QRectF MonitorsDialog::panelRect(int index) const {
 
 QString MonitorsDialog::panelLabel(int index) const {
     return QString::number(index + 1) + "  " + monitors[index].name;
+}
+
+int MonitorsDialog::panelAt(const QPointF &position) const {
+    for (int i = previewPanels.size() - 1; i >= 0; --i) {
+        if (previewPanels[i].outline->rect().contains(position)) return i;
+    }
+    return -1;
 }
 
 void MonitorsDialog::showCalibration() {
@@ -289,25 +362,99 @@ void MonitorsDialog::updateCalibrationControls() {
     }
 }
 
-void MonitorsDialog::updatePreview() {
+void MonitorsDialog::updatePreview(bool keepFraming) {
     auto *scene = preview->scene();
-    scene->clear();
-    for (int i = 0; i < rows.size(); ++i) {
+    const bool active = calibration.active();
+    for (int i = 0; i < previewPanels.size(); ++i) {
+        const auto &panel = previewPanels[i];
         const QRectF rect = panelRect(i);
         const QColor color = QColor::fromHsv((i * 75 + 200) % 360, 90, 200);
-        const bool active = calibration.active();
-        scene->addRect(rect, QPen(palette().text().color()), active ? calibrationGrid : QBrush(color));
-        auto *label = scene->addText(panelLabel(i));
-        label->setDefaultTextColor(active ? Qt::white : Qt::black);
-        label->setScale(qMin(1.0, rect.width() / qMax(1.0, label->boundingRect().width())));
-        label->setPos(rect.center() - label->boundingRect().center() * label->scale());
+        const bool dragging = i == draggedPanel;
+        QPen border(dragging ? palette().highlight().color() : palette().text().color());
+        border.setCosmetic(true);
+        border.setWidth(dragging ? 2 : 1);
+        // Keep the item origin fixed so the calibration grid stays in scene coordinates.
+        panel.outline->setRect(rect);
+        panel.outline->setPen(border);
+        panel.outline->setBrush(active ? calibrationGrid : QBrush(color));
+        panel.outline->setZValue(dragging ? 1 : 0);
+        const auto labelBounds = panel.label->boundingRect();
+        panel.label->setBrush(active ? Qt::white : Qt::black);
+        panel.label->setScale(qMin(1.0, rect.width() / qMax(1.0, labelBounds.width())));
+        panel.label->setPos(rect.center() - labelBounds.center() * panel.label->scale());
     }
-    scene->setSceneRect(scene->itemsBoundingRect());
+    // Updating the view transform mid-drag would change the position under the cursor.
+    if (draggedPanel >= 0) return;
+    const auto bounds = scene->itemsBoundingRect();
+    const auto viewportArea = preview->viewport()->rect().adjusted(2, 2, -2, -2);
+    if (keepFraming && preview->mapToScene(viewportArea).boundingRect().contains(bounds)) return;
+    const qreal margin = qMax(bounds.width(), bounds.height()) * 0.015;
+    scene->setSceneRect(bounds.adjusted(-margin, -margin, margin, margin));
     preview->fitInView(scene->sceneRect(), Qt::KeepAspectRatio);
 }
 
 void MonitorsDialog::done(int result) {
     if (!calibration.active() || endCalibration()) QDialog::done(result);
+}
+
+bool MonitorsDialog::eventFilter(QObject *watched, QEvent *event) {
+    if (!preview || watched != preview->viewport()) return QDialog::eventFilter(watched, event);
+    auto *viewport = preview->viewport();
+    const auto scenePosition = [this](const QMouseEvent *mouse) {
+        return preview->viewportTransform().inverted().map(mouse->position());
+    };
+    switch (event->type()) {
+    case QEvent::MouseButtonPress:
+    case QEvent::MouseButtonDblClick: {
+        const auto *mouse = static_cast<QMouseEvent *>(event);
+        if (mouse->button() != Qt::LeftButton) break;
+        preview->setFocus(Qt::MouseFocusReason);
+        lastDragPosition = scenePosition(mouse);
+        draggedPanel = panelAt(lastDragPosition);
+        if (draggedPanel < 0) break;
+        draggedTopLeft = panelRect(draggedPanel).topLeft();
+        viewport->setCursor(Qt::ClosedHandCursor);
+        updatePreview();
+        return true;
+    }
+    case QEvent::MouseMove: {
+        const auto *mouse = static_cast<QMouseEvent *>(event);
+        const QPointF position = scenePosition(mouse);
+        if (draggedPanel < 0) {
+            viewport->setCursor(panelAt(position) >= 0 ? Qt::OpenHandCursor : Qt::ArrowCursor);
+            break;
+        }
+        const qreal speed = mouse->modifiers().testFlag(Qt::ShiftModifier) ? 0.25 : 1.0;
+        const QPointF topLeft = draggedTopLeft + (position - lastDragPosition) * speed;
+        lastDragPosition = position;
+        const auto &row = rows[draggedPanel];
+        draggedTopLeft = {qBound(row.left->minimum(), topLeft.x(), row.left->maximum()),
+                          qBound(row.top->minimum(), topLeft.y(), row.top->maximum())};
+        // Accumulate movement before rounding it to the editors' precision.
+        const QSignalBlocker blockLeft(row.left), blockTop(row.top);
+        row.left->setValue(draggedTopLeft.x());
+        row.top->setValue(draggedTopLeft.y());
+        updatePreview();
+        return true;
+    }
+    case QEvent::MouseButtonRelease:
+        if (draggedPanel < 0 || static_cast<QMouseEvent *>(event)->button() != Qt::LeftButton) break;
+        draggedPanel = -1;
+        updatePreview(true);
+        viewport->setCursor(panelAt(scenePosition(static_cast<QMouseEvent *>(event))) >= 0
+                            ? Qt::OpenHandCursor : Qt::ArrowCursor);
+        return true;
+    case QEvent::UngrabMouse:
+    case QEvent::Hide:
+        if (draggedPanel < 0) break;
+        draggedPanel = -1;
+        viewport->unsetCursor();
+        updatePreview(true);
+        break;
+    default:
+        break;
+    }
+    return QDialog::eventFilter(watched, event);
 }
 
 void MonitorsDialog::resizeEvent(QResizeEvent *event) {
