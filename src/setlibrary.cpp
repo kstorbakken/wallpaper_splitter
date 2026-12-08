@@ -20,6 +20,7 @@
 #include <QStandardPaths>
 #include <QUrl>
 #include <algorithm>
+#include <cmath>
 
 namespace {
 const auto lockScreenConfigName = QStringLiteral("kscreenlockerrc");
@@ -34,6 +35,27 @@ QRect rectangle(const QJsonValue &value) {
     return {o.value("x").toInt(), o.value("y").toInt(),
             o.value("width").toInt(), o.value("height").toInt()};
 }
+QSize imageSize(const QJsonValue &value) {
+    const auto size = value.toObject();
+    return {size.value("width").toInt(), size.value("height").toInt()};
+}
+
+bool canRenderSize(const QSize &size) {
+    const qint64 limit = QImageReader::allocationLimit();
+    return !size.isEmpty() && (limit == 0 || qint64(size.width()) * size.height() <= limit * 1024 * 1024 / 4);
+}
+
+bool matchesCropDigests(const WallpaperSet &set, const QImage &image) {
+    QList<CropArtifact> artifacts;
+    if (!OutputService::createCrops(image, set.screens, &artifacts).success) return false;
+    const auto crops = set.manifest.value("crops").toArray();
+    if (crops.size() != artifacts.size()) return false;
+    for (int i = 0; i < artifacts.size(); ++i) {
+        if (artifacts[i].digest != crops.at(i).toObject().value("digest").toString()) return false;
+    }
+    return true;
+}
+
 OperationResult save(const WallpaperSet &set) {
     QSaveFile file(QDir(set.directory).filePath("manifest.json"));
     const auto data = QJsonDocument(set.manifest).toJson();
@@ -79,6 +101,11 @@ OperationResult installLockScreenWallpaper() {
 
 SetLibrary::SetLibrary(const QString &managedRoot)
     : root(managedRoot.isEmpty() ? OutputService::defaultManagedRoot() : managedRoot) {}
+
+bool SetLibrary::isManagedCropFileName(const QString &name) {
+    static const QRegularExpression generated(QStringLiteral(R"(\Ascreen-[1-9][0-9]*-[a-f0-9]{16}\.(png|jpe?g)\z)"));
+    return generated.match(name).hasMatch();
+}
 
 OperationResult SetLibrary::load(const QString &id, WallpaperSet *set) const {
     if (set == nullptr) return failure(QObject::tr("No set output was provided."));
@@ -131,6 +158,17 @@ OperationResult SetLibrary::load(const QString &id, WallpaperSet *set) const {
         if (!reader.canRead() || reader.size() != screen.cropRect.size())
             set->problem = QObject::tr("A generated image is missing, unreadable, or has changed dimensions.");
     }
+    const auto retired = m.value("retiredCrops");
+    if (!retired.isUndefined() && !retired.isArray())
+        return failure(QObject::tr("The set contains an invalid list of previous crops."));
+    for (const auto &value : retired.toArray()) {
+        const QString relative = value.toString();
+        const QString path = QDir(set->directory).filePath(relative);
+        if (!isManagedCropFileName(relative) || paths.contains(relative) || QFileInfo(path).isSymLink())
+            return failure(QObject::tr("The set contains an unsafe previous crop path."));
+        paths.insert(relative);
+        set->retiredPaths.append(path);
+    }
     return OperationResult::ok();
 }
 
@@ -146,6 +184,61 @@ QList<WallpaperSet> SetLibrary::sets() const {
         return a.manifest.value("createdAt").toString() > b.manifest.value("createdAt").toString();
     });
     return result;
+}
+
+bool SetLibrary::matchesMonitorLayout(const WallpaperSet &set, const QList<MonitorInfo> &monitors,
+                                      const MonitorPreferences &preferences) {
+    QList<QRect> geometries;
+    for (const auto &monitor : monitors) geometries.append(monitor.desktopGeometry);
+    if (monitors.isEmpty() || !validateLayout(set.screens, geometries).success) return false;
+
+    const auto layout = MonitorLayout::rectangles(monitors, preferences);
+    QRectF layoutBounds;
+    for (const auto &panel : layout) layoutBounds = layoutBounds.united(panel);
+    QRectF cropBounds;
+    for (const auto &screen : set.screens) cropBounds = cropBounds.united(QRectF(screen.cropRect));
+    // The original framing can have any scale or offset. Compare the shape of
+    // the layout, allowing for rounding the panel edges to source pixels.
+    const auto fit = MonitorLayout::largestFit(layoutBounds, cropBounds);
+    constexpr qreal edgeTolerance = 2;
+    for (const auto &screen : set.screens) {
+        const QRectF crop(screen.cropRect);
+        const QRectF panel = fit.mapRect(layout.at(geometries.indexOf(screen.desktopGeometry)));
+        if (std::abs(panel.left() - crop.left()) > edgeTolerance
+            || std::abs(panel.top() - crop.top()) > edgeTolerance
+            || std::abs(panel.right() - crop.right()) > edgeTolerance
+            || std::abs(panel.bottom() - crop.bottom()) > edgeTolerance) return false;
+    }
+    return true;
+}
+
+SetFraming SetLibrary::framing(const WallpaperSet &set, const QImage &source) {
+    const QSize size = imageSize(set.manifest.value("renderedSize"));
+    QRectF bounds;
+    for (const auto &screen : set.screens) bounds = bounds.united(QRectF(screen.cropRect));
+    if (!canRenderSize(size) || bounds.isEmpty() || !QRectF(QPointF(), QSizeF(size)).contains(bounds))
+        return {};
+
+    SetFraming framing{bounds, size, {}, false};
+    const auto panorama = set.manifest.value("panoramaSize");
+    const bool sameSourceSize = source.size() == imageSize(set.manifest.value("originalSize"));
+    if (!panorama.isUndefined()) {
+        const QSize panoramaSize = imageSize(panorama);
+        if (canRenderSize(panoramaSize)) framing.panoramaSize = panoramaSize;
+        framing.sourceMappingKnown = sameSourceSize && (panorama.isNull() || !framing.panoramaSize.isEmpty());
+        return framing;
+    }
+    if (!sameSourceSize) return framing;
+    // Legacy sets can distinguish a full-image resize from a centered panorama
+    // by comparing the rendered crops to the saved digests, even for JPEG sets.
+    const auto full = source.size() == size ? source : source.scaled(size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    if (matchesCropDigests(set, full)) {
+        framing.sourceMappingKnown = true;
+    } else if (matchesCropDigests(set, MonitorLayout::renderPanoramaAtSize(source, size))) {
+        framing.panoramaSize = size;
+        framing.sourceMappingKnown = true;
+    }
+    return framing;
 }
 
 OperationResult SetLibrary::rename(const QString &id, const QString &name) const {
@@ -287,7 +380,8 @@ OperationResult SetLibrary::remove(const QString &id, PlasmaApplicator &applicat
     auto result = load(id, &set);
     if (!result.success) return result;
     QStringList owned{"manifest.json"};
-    for (const auto &path : set.paths) owned.append(QFileInfo(path).fileName());
+    const QStringList cropFiles = set.paths + set.retiredPaths;
+    for (const auto &path : cropFiles) owned.append(QFileInfo(path).fileName());
     const QDir directory(set.directory);
     const auto entries = directory.entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System);
     for (const auto &entry : entries)
@@ -334,7 +428,7 @@ OperationResult SetLibrary::remove(const QString &id, PlasmaApplicator &applicat
             return OperationResult::failure(OperationError::Plasma,
                 QObject::tr("Plasma still references this set. Replace it wherever it is used on the desktop or lock screen, then try again."));
     }
-    for (const auto &path : set.paths)
+    for (const auto &path : cropFiles)
         if (QFileInfo::exists(path) && !QFile::remove(path))
             return failure(QObject::tr("Could not delete %1.").arg(path));
     if (!QFile::remove(directory.filePath("manifest.json")) || !QDir().rmdir(set.directory))

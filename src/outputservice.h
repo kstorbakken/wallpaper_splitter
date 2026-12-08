@@ -20,6 +20,7 @@ enum class OperationError {
 
 enum class CollisionPolicy { Ask, Fail, Replace, Revision };
 enum class OutputFormat { Automatic, Jpeg, Png };
+struct WallpaperSet;
 
 struct OperationResult {
     bool success{false};
@@ -93,7 +94,11 @@ public:
     static OperationResult saveManaged(const QImage &image, const QSize &originalSize,
                                        const QList<ScreenCrop> &screens, const QString &sourceName,
                                        const QString &sourcePath, const QString &managedRoot = {},
-                                       OutputFormat format = OutputFormat::Automatic, int jpegQuality = 90);
+                                       OutputFormat format = OutputFormat::Automatic, int jpegQuality = 90,
+                                       const QSize &panoramaSize = {});
+    static OperationResult replaceManaged(const WallpaperSet &set, const QImage &image, const QSize &originalSize,
+                                          const QList<ScreenCrop> &screens, const QString &sourcePath,
+                                          OutputFormat format, int jpegQuality, const QSize &panoramaSize);
     static OperationResult createCrops(const QImage &image,
                                        const QList<ScreenCrop> &screens,
                                        QList<CropArtifact> *artifacts);
@@ -114,7 +119,7 @@ public:
                                         const QString &sourceName,
                                         const QString &sourcePath,
                                         PlasmaApplicator &applicator,
-                                        const QString &managedRoot = {});
+                                        const QString &managedRoot = {}, const QSize &panoramaSize = {});
 
     static QString sanitizeFileComponent(const QString &value);
     static OperationResult validateFileNameTemplate(const QString &fileNameTemplate);
@@ -126,7 +131,8 @@ private:
     static OperationResult writeManaged(const QImage &image, const QSize &originalSize,
                                         const QList<ScreenCrop> &screens, const QString &sourceName,
                                         const QString &sourcePath, PlasmaApplicator *applicator,
-                                        const QString &managedRoot, OutputFormat format, int jpegQuality);
+                                        const QString &managedRoot, OutputFormat format, int jpegQuality,
+                                        const QSize &panoramaSize, const WallpaperSet *replacement = nullptr);
 
 };
 

@@ -46,6 +46,7 @@
 #include "settingsdialog.h"
 #include "setlibrary.h"
 #include "setlibrarydialog.h"
+#include "slideshow.h"
 #include "monitorlayout.h"
 #include "monitorsdialog.h"
 #include "batchsplitter.h"
@@ -146,6 +147,9 @@ private slots:
     void lockScreenCrossfadesPublishedCrops();
     void libraryHandlesBrokenSets();
     void libraryDialogShowsSets();
+    void libraryRecropsFromSource_data();
+    void libraryRecropsFromSource();
+    void replacingSetHandlesConflictsAndKeepsPreviousFiles();
     void physicalLayoutCompensatesForPixelDensity();
     void physicalMeasurementsHandleRotationAndInvalidData();
     void physicalMeasurementsPersistSeparately();
@@ -1678,6 +1682,193 @@ void SplitImageTest::libraryDialogShowsSets() {
     QTRY_COMPARE(list->visualItemRect(longName).height(), wideHeight);
 }
 
+void SplitImageTest::libraryRecropsFromSource_data() {
+    QTest::addColumn<QSize>("panoramaSize");
+    QTest::addColumn<bool>("legacy");
+    QTest::newRow("legacy-full-image") << QSize() << true;
+    QTest::newRow("legacy-panorama") << QSize(720, 480) << true;
+    QTest::newRow("resized-panorama") << QSize(960, 540) << false;
+}
+
+void SplitImageTest::libraryRecropsFromSource() {
+    QFETCH(QSize, panoramaSize);
+    QFETCH(bool, legacy);
+    QTemporaryDir folder;
+    QVERIFY(folder.isValid());
+    const auto previous = AppSettings::load();
+    const auto restore = qScopeGuard([&] { AppSettings::save(previous); });
+    auto preferences = previous;
+    preferences.libraryDirectory = folder.filePath("library");
+    preferences.outputFormat = OutputFormat::Png;
+    AppSettings::save(preferences);
+    const auto monitors = MonitorLayout::connectedMonitors();
+    const auto calibration = AppSettings::loadMonitors();
+    QImage image(400, 300, QImage::Format_RGB32);
+    for (int y = 0; y < image.height(); ++y)
+        for (int x = 0; x < image.width(); ++x)
+            image.setPixelColor(x, y, QColor(x / 2, y / 2, (x + y) % 256));
+    const auto sourcePath = folder.filePath("panorama.png");
+    QVERIFY(image.save(sourcePath));
+    const QSize canvasSize(720, 480);
+    const auto base = panoramaSize.isEmpty() ? image : MonitorLayout::renderPanoramaAtSize(image, panoramaSize);
+    const auto rendered = base.scaled(canvasSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    const auto layout = MonitorLayout::rectangles(monitors, calibration);
+    QRectF layoutBounds;
+    for (const auto &panel : layout) layoutBounds = layoutBounds.united(panel);
+    QVERIFY(!layoutBounds.isEmpty());
+    const auto transform = MonitorLayout::largestFit(layoutBounds, QRectF(100, 50, 230, 170));
+    QList<ScreenCrop> screens;
+    QRect savedBounds;
+    for (int i = 0; i < monitors.size(); ++i) {
+        // The old calibration allotted more vertical space than the current layout.
+        const auto crop = QTransform::fromScale(1, 1.2).mapRect(transform.mapRect(layout[i])).toAlignedRect();
+        screens.append({monitors[i].name, i + 1, monitors[i].desktopGeometry, crop});
+        savedBounds = savedBounds.united(crop);
+    }
+    screens[0].desktopGeometry.translate(100000, 0);
+    const auto old = OutputService::saveManaged(rendered, image.size(), screens, "panorama.png", sourcePath,
+                                                 {}, OutputFormat::Jpeg, 90, panoramaSize);
+    QVERIFY2(old.success, qPrintable(old.message));
+    const QString oldId = QFileInfo(old.manifestPath).dir().dirName();
+    SetLibrary setLibrary;
+    QVERIFY(setLibrary.rename(oldId, "My panorama").success);
+    WallpaperSet original;
+    QVERIFY(setLibrary.load(oldId, &original).success);
+    Slideshow slideshow(folder.filePath("slideshow.json"), preferences.libraryDirectory);
+    SystemdSlideshowScheduler scheduler(folder.filePath("units"), {},
+        [](const QStringList &) { return OperationResult::ok(); });
+    SlideshowSettings playlist;
+    playlist.setIds = {oldId};
+    QVERIFY(slideshow.configure(playlist, scheduler).success);
+    if (legacy) {
+        QFile manifest(old.manifestPath);
+        QVERIFY(manifest.open(QIODevice::ReadOnly));
+        auto json = QJsonDocument::fromJson(manifest.readAll()).object();
+        manifest.close();
+        json.remove("panoramaSize");
+        QVERIFY(manifest.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const auto data = QJsonDocument(json).toJson();
+        QCOMPARE(manifest.write(data), data.size());
+    }
+
+    WallpaperSplitter editor;
+    editor.show();
+    auto *library = editor.findChild<QPushButton *>("libraryButton");
+    bool warningShown = false;
+    QTimer::singleShot(0, &editor, [&] {
+        auto *dialog = dynamic_cast<SetLibraryDialog *>(QApplication::activeModalWidget());
+        if (!dialog) {
+            if (auto *modal = qobject_cast<QDialog *>(QApplication::activeModalWidget())) modal->reject();
+            return;
+        }
+        auto *list = dialog->findChild<WallpaperSetList *>("setList");
+        auto *recrop = dialog->findChild<QPushButton *>("recropSet");
+        warningShown = list && list->currentItem() && recrop && recrop->isVisible()
+            && !list->currentItem()->icon(WallpaperSetList::DateAdded).isNull();
+        if (warningShown) {
+            QTimer::singleShot(0, &editor, [] {
+                if (auto *message = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) message->accept();
+            });
+            recrop->click();
+        } else {
+            dialog->reject();
+        }
+    });
+    library->click();
+    QVERIFY(warningShown);
+    auto *saveUpdate = editor.findChild<QPushButton *>("saveUpdatedSet");
+    QVERIFY(saveUpdate && saveUpdate->isVisible());
+    QTimer::singleShot(0, &editor, [] {
+        if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget())) dialog->accept();
+    });
+    saveUpdate->click();
+
+    QCOMPARE(setLibrary.sets().size(), 1);
+    WallpaperSet updated;
+    QVERIFY(setLibrary.load(oldId, &updated).success);
+    QCOMPARE(updated.name, original.name);
+    QCOMPARE(updated.manifest.value("createdAt"), original.manifest.value("createdAt"));
+    QCOMPARE(updated.manifest.value("sourcePath").toString(), sourcePath);
+    QVERIFY(SetLibrary::matchesMonitorLayout(updated, monitors, calibration));
+    QRect updatedBounds;
+    for (const auto &screen : updated.screens) updatedBounds = updatedBounds.united(screen.cropRect);
+    QVERIFY(savedBounds.adjusted(-1, -1, 1, 1).contains(updatedBounds));
+    QVERIFY((updatedBounds.center() - savedBounds.center()).manhattanLength() <= 2);
+    const auto &crop = updated.screens.first().cropRect;
+    const QImage saved(updated.paths.first());
+    QCOMPARE(saved.pixelColor(0, 0), rendered.pixelColor(crop.topLeft()));
+    QCOMPARE(saved.pixelColor(saved.rect().center()), rendered.pixelColor(crop.topLeft() + saved.rect().center()));
+    if (panoramaSize.isEmpty()) QVERIFY(updated.manifest.value("panoramaSize").isNull());
+    else QCOMPARE(updated.manifest.value("panoramaSize").toObject().value("width").toInt(), panoramaSize.width());
+    QVERIFY(QFileInfo::exists(old.paths.first()));
+    QVERIFY(updated.retiredPaths.contains(old.paths.first()));
+    SlideshowSettings reloaded;
+    QVERIFY(slideshow.load(&reloaded).success);
+    QCOMPARE(reloaded.setIds, playlist.setIds);
+    FakePlasmaApplicator plasma(true);
+    QVERIFY(slideshow.next(monitors, plasma).success);
+    QCOMPARE(plasma.receivedPaths, updated.paths);
+
+    auto *apply = editor.findChild<QPushButton *>("applyButton");
+    QVERIFY(apply && apply->menu());
+    QTimer::singleShot(0, &editor, [] {
+        if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget())) dialog->accept();
+    });
+    apply->menu()->actions().at(2)->trigger(); // Save to Library keeps a separate version.
+    QCOMPARE(setLibrary.sets().size(), 2);
+}
+
+void SplitImageTest::replacingSetHandlesConflictsAndKeepsPreviousFiles() {
+    QTemporaryDir folder;
+    QVERIFY(folder.isValid());
+    const auto root = folder.filePath("sets");
+    QImage oldImage(20, 10, QImage::Format_RGB32);
+    oldImage.fill(Qt::red);
+    QImage newImage(20, 10, QImage::Format_RGB32);
+    newImage.fill(Qt::blue);
+    const QList<ScreenCrop> screens{{"a", 1, {0, 0, 10, 10}, {0, 0, 10, 10}},
+                                    {"b", 2, {10, 0, 10, 10}, {10, 0, 10, 10}}};
+    const auto old = OutputService::saveManaged(oldImage, oldImage.size(), screens, "old.png", {}, root);
+    const auto candidate = OutputService::saveManaged(newImage, newImage.size(), screens, "new.png", {},
+                                                      folder.filePath("candidate"));
+    QVERIFY(old.success && candidate.success);
+    SetLibrary library(root);
+    const auto original = library.sets().first();
+    const QDir directory(original.directory);
+    const auto makeReplacement = [&] {
+        return OutputService::replaceManaged(original, newImage, newImage.size(), screens, {},
+                                              OutputFormat::Png, 90, {});
+    };
+    QFile unrelated(directory.filePath(QFileInfo(candidate.paths.last()).fileName()));
+    QVERIFY(unrelated.open(QIODevice::WriteOnly));
+    unrelated.write("unrelated");
+    unrelated.close();
+    QCOMPARE(makeReplacement().error, OperationError::Collision);
+    QVERIFY(!directory.exists(QFileInfo(candidate.paths.first()).fileName()));
+    WallpaperSet afterFailure;
+    QVERIFY(library.load(original.id, &afterFailure).success);
+    QCOMPARE(afterFailure.manifest, original.manifest);
+    QVERIFY(unrelated.remove());
+    const auto updated = makeReplacement();
+    QVERIFY(updated.success);
+    QCOMPARE(updated.manifestPath, old.manifestPath);
+    QCOMPARE(makeReplacement().error, OperationError::Collision);
+
+    const auto savedOld = OutputService::saveManaged(oldImage, oldImage.size(), screens, "old.png", {}, root);
+    QVERIFY(savedOld.success);
+    QVERIFY(savedOld.manifestPath != old.manifestPath);
+    QCOMPARE(OutputService::saveManaged(oldImage, oldImage.size(), screens, "old.png", {}, root).manifestPath,
+             savedOld.manifestPath);
+    FakePlasmaApplicator plasma(true);
+    plasma.references = OperationResult::ok({old.paths.first()});
+    QVERIFY(!library.remove(original.id, plasma).success);
+    plasma.references = OperationResult::ok();
+    QVERIFY(library.remove(original.id, plasma).success);
+    QVERIFY(!QFileInfo::exists(old.paths.first()));
+    QVERIFY(!QFileInfo::exists(updated.paths.first()));
+    QVERIFY(QFileInfo::exists(savedOld.paths.first()));
+}
+
 void SplitImageTest::physicalLayoutCompensatesForPixelDensity() {
     const QList<MonitorInfo> monitors{{"a", "left", QRect(0, 0, 800, 400), QSizeF(100, 50)},
                                        {"b", "right", QRect(800, 0, 1600, 800), QSizeF(100, 50)}};
@@ -1711,6 +1902,10 @@ void SplitImageTest::physicalLayoutCompensatesForPixelDensity() {
     QVERIFY(OutputService::applyManaged(image, image.size(), screens, "source.png", {}, plasma, root.path()).success);
     QCOMPARE(plasma.receivedScreens[1].desktopGeometry, monitors[1].desktopGeometry);
     const auto saved = SetLibrary(root.path()).sets().first();
+    QVERIFY(SetLibrary::matchesMonitorLayout(saved, monitors, preferences));
+    const QList<MonitorInfo> reordered{monitors[1], monitors[0]};
+    QVERIFY(SetLibrary::matchesMonitorLayout(saved, reordered, preferences));
+    QVERIFY(!SetLibrary::matchesMonitorLayout(saved, monitors, {}));
     QCOMPARE(saved.screens[1].cropRect, QRect(400, 0, 400, 200));
     QCOMPARE(saved.screens[1].desktopGeometry, monitors[1].desktopGeometry);
     // Preview must use physical crop proportions, even though the second desktop is twice as wide.
@@ -1720,6 +1915,7 @@ void SplitImageTest::physicalLayoutCompensatesForPixelDensity() {
     QVERIFY(qAbs(previewColor.green() - sourceColor.green()) <= 2);
     QVERIFY(qAbs(previewColor.blue() - sourceColor.blue()) <= 2);
     preferences.measurements["b"].position = {-105, -10};
+    QVERIFY(!SetLibrary::matchesMonitorLayout(saved, monitors, preferences));
     layout = MonitorLayout::rectangles(monitors, preferences);
     QCOMPARE(layout[1].topLeft(), QPointF(-420, -40));
     QCOMPARE(layout[0].left() - layout[1].right(), 20.0); // 5 mm bezel gap.

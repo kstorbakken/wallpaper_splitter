@@ -5,6 +5,7 @@
 #include <QJsonObject>
 
 struct MonitorInfo;
+struct MonitorPreferences;
 
 struct WallpaperSet {
     QString id;
@@ -13,7 +14,15 @@ struct WallpaperSet {
     QJsonObject manifest;
     QList<ScreenCrop> screens;
     QStringList paths;
+    QStringList retiredPaths;
     QString problem;
+};
+
+struct SetFraming {
+    QRectF cropBounds;
+    QSize renderedSize;
+    QSize panoramaSize;
+    bool sourceMappingKnown{false};
 };
 
 class SetLibrary {
@@ -29,6 +38,10 @@ public:
     OperationResult applyLockScreen(const QString &id, const QList<MonitorInfo> &monitors,
                                     bool *applicationAttempted = nullptr) const;
     static bool hasLiveLockScreen();
+    static bool isManagedCropFileName(const QString &name);
+    static bool matchesMonitorLayout(const WallpaperSet &set, const QList<MonitorInfo> &monitors,
+                                     const MonitorPreferences &preferences);
+    static SetFraming framing(const WallpaperSet &set, const QImage &source);
     OperationResult exportSet(const QString &id, const ExportOptions &options) const;
     OperationResult remove(const QString &id, PlasmaApplicator &applicator) const;
     static QImage preview(const WallpaperSet &set, const QSize &size);

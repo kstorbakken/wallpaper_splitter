@@ -67,9 +67,13 @@ QRectF ScreensItem::layoutBounds() const {
 }
 
 void ScreensItem::fitAsLargeAsPossible() {
+    fitWithin(parentItem()->boundingRect());
+}
+
+void ScreensItem::fitWithin(const QRectF &target) {
     const QRectF bounds = layoutBounds();
-    if (bounds.isEmpty()) return;
-    const auto fit = MonitorLayout::largestFit(bounds, parentItem()->boundingRect());
+    if (bounds.isEmpty() || target.isEmpty()) return;
+    const auto fit = MonitorLayout::largestFit(bounds, target);
     setScale(fit.m11());
     setPos(pos() + fit.mapRect(bounds).center() - mapRectToParent(bounds).center());
 }

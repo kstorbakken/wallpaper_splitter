@@ -8,11 +8,14 @@
 #include <QCheckBox>
 #include <QDateTime>
 #include <QDialogButtonBox>
+#include <QDir>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QGuiApplication>
 #include <QHeaderView>
 #include <QHBoxLayout>
 #include <QInputDialog>
+#include <QImageReader>
 #include <QLabel>
 #include <QMessageBox>
 #include <QPlainTextEdit>
@@ -113,6 +116,16 @@ SetLibraryDialog::SetLibraryDialog(QWidget *parent, const QString &root)
     list->sortBy(WallpaperSetList::DateAdded, Qt::DescendingOrder);
     auto *panel = new QWidget(splitter);
     auto *panelLayout = new QVBoxLayout(panel);
+    layoutNotice = new QLabel(panel);
+    layoutNotice->setObjectName("setLayoutNotice");
+    layoutNotice->setTextFormat(Qt::PlainText);
+    layoutNotice->setWordWrap(true);
+    panelLayout->addWidget(layoutNotice);
+    recropButton = new QPushButton(tr("Re-crop for Current Monitors…"), panel);
+    recropButton->setObjectName("recropSet");
+    recropButton->setAutoDefault(false);
+    panelLayout->addWidget(recropButton, 0, Qt::AlignLeading);
+    connect(recropButton, &QPushButton::clicked, this, &SetLibraryDialog::openSourceForRecrop);
     previewLabel = new QLabel(panel);
     previewLabel->setAlignment(Qt::AlignCenter);
     previewLabel->setMinimumHeight(180);
@@ -266,10 +279,24 @@ void SetLibraryDialog::refresh(const QString &selectedId) {
     const QSignalBlocker blocker(list);
     list->clear();
     entries = library.sets();
+    layoutMismatches.clear();
+    const auto monitors = MonitorLayout::connectedMonitors();
+    const auto monitorPreferences = AppSettings::loadMonitors();
+    const auto warning = QIcon::fromTheme(QStringLiteral("dialog-warning"),
+                                          style()->standardIcon(QStyle::SP_MessageBoxWarning));
+    const int iconSize = style()->pixelMetric(QStyle::PM_SmallIconSize);
+    const QIcon warningIcon(warning.pixmap(iconSize, iconSize));
     QTreeWidgetItem *selected = nullptr;
     for (const auto &set : entries) {
         auto *item = list->addSet(set, libraryThumbnail(set, list->iconSize()),
                                   checked.contains(set.id) ? Qt::Checked : Qt::Unchecked);
+        if (set.problem.isEmpty() && !SetLibrary::matchesMonitorLayout(set, monitors, monitorPreferences)) {
+            layoutMismatches.insert(set.id);
+            item->setIcon(WallpaperSetList::DateAdded, warningIcon);
+            const QString date = item->toolTip(WallpaperSetList::DateAdded);
+            const QString notice = tr("Saved crops use a different monitor layout.");
+            item->setToolTip(WallpaperSetList::DateAdded, date.isEmpty() ? notice : notice + '\n' + date);
+        }
         if (set.id == currentId) selected = item;
     }
     list->refreshSort();
@@ -285,11 +312,20 @@ void SetLibraryDialog::select() {
     const auto *selected = actionSet({WallpaperSetList::setId(list->currentItem())});
     details->clear();
     previewLabel->clear();
+    const bool layoutChanged = selected && layoutMismatches.contains(selected->id);
+    layoutNotice->setVisible(layoutChanged);
+    recropButton->setVisible(layoutChanged);
     if (!selected) {
         updateBulkControls();
         return;
     }
     const auto &set = *selected;
+    if (layoutChanged) {
+        const QFileInfo source(set.manifest.value("sourcePath").toString());
+        layoutNotice->setText(source.isAbsolute() && source.isFile() && source.isReadable()
+            ? tr("Saved crops use a different monitor layout. Re-crop the original image to update the set.")
+            : tr("Saved crops use a different monitor layout. Locate the original image to re-crop and update the set."));
+    }
     previewLabel->setPixmap(QPixmap::fromImage(SetLibrary::preview(set, QSize(480, 200))));
     const auto &m = set.manifest;
     const auto date = QDateTime::fromString(m.value("createdAt").toString(), Qt::ISODateWithMs);
@@ -308,6 +344,23 @@ void SetLibraryDialog::select() {
     }
     details->setPlainText(text);
     updateBulkControls();
+}
+
+void SetLibraryDialog::openSourceForRecrop() {
+    const auto *selected = actionSet({WallpaperSetList::setId(list->currentItem())});
+    if (!selected || !layoutMismatches.contains(selected->id)) return;
+    const QFileInfo recorded(selected->manifest.value("sourcePath").toString());
+    QString path = recorded.absoluteFilePath();
+    if (!recorded.isAbsolute() || !recorded.isFile() || !QImageReader(path).canRead()) {
+        const QString directory = recorded.isAbsolute() && recorded.dir().exists()
+            ? recorded.absolutePath() : AppSettings::load().inputDirectory;
+        path = QFileDialog::getOpenFileName(this, tr("Locate the original wallpaper image"), directory,
+                                            tr("Images (*.jpg *.jpeg *.png *.bmp *.webp);;All files (*)"));
+    }
+    if (path.isEmpty()) return;
+    recropSource = path;
+    recropSet = *selected;
+    accept();
 }
 
 QStringList SetLibraryDialog::checkedIds() const {

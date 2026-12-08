@@ -33,6 +33,12 @@ WallpaperSplitter::WallpaperSplitter(QWidget *parent)
     auto *graphicsView = new GraphicsView(this);
     delete ui->verticalLayout->replaceWidget(ui->graphicsView, graphicsView)->widget();
     ui->graphicsView = graphicsView;
+    saveUpdateButton = new QPushButton(tr("Replace Library Set"), this);
+    saveUpdateButton->setObjectName("saveUpdatedSet");
+    saveUpdateButton->setAutoDefault(false);
+    saveUpdateButton->hide();
+    ui->verticalLayout->insertWidget(0, saveUpdateButton, 0, Qt::AlignRight);
+    connect(saveUpdateButton, &QPushButton::clicked, this, &WallpaperSplitter::replaceLibrarySet);
 
     auto *scene = new QGraphicsScene(this);
     ui->graphicsView->setScene(scene);
@@ -91,7 +97,8 @@ WallpaperSplitter::WallpaperSplitter(QWidget *parent)
     ui->footerLayout->insertWidget(1, libraryButton);
     connect(libraryButton, &QPushButton::clicked, this, [this] {
         SetLibraryDialog dialog(this);
-        dialog.exec();
+        if (dialog.exec() == QDialog::Accepted && !dialog.sourceToRecrop().isEmpty())
+            openImage(QUrl::fromLocalFile(dialog.sourceToRecrop()), &dialog.setToRecrop());
     });
     auto *settingsMenu = new QMenu(ui->settingsButton);
     ui->settingsButton->setMenu(settingsMenu);
@@ -136,6 +143,8 @@ void WallpaperSplitter::selectImage() {
 }
 
 void WallpaperSplitter::displayImage(const QImage &image) {
+    saveUpdateButton->hide();
+    replacementSet.reset();
     ui->graphicsView->scene()->clear();
     imageItem = new ResizableImageItem(image);
     ui->graphicsView->scene()->addItem(imageItem);
@@ -165,6 +174,10 @@ void WallpaperSplitter::addImage(QImage &image) {
 }
 
 void WallpaperSplitter::addImage(const QUrl &url) {
+    openImage(url, nullptr);
+}
+
+void WallpaperSplitter::openImage(const QUrl &url, const WallpaperSet *set) {
     if (url.isEmpty()) return;
     if (!url.isLocalFile()) {
         QMessageBox::warning(this, tr("Could not open image"),
@@ -183,6 +196,17 @@ void WallpaperSplitter::addImage(const QUrl &url) {
     preferences.inputDirectory = candidate.absolutePath();
     AppSettings::save(preferences);
     displayImage(image);
+    if (!set) return;
+    replacementSet = std::make_unique<WallpaperSet>(*set);
+    const auto framing = SetLibrary::framing(*set, image);
+    const bool restored = imageItem->restoreRendering(framing.renderedSize, framing.panoramaSize);
+    if (restored) screenGroup->fitWithin(framing.cropBounds);
+    saveUpdateButton->show();
+    scaleView();
+    if (!restored || !framing.sourceMappingKnown) {
+        QMessageBox::information(this, tr("Review Wallpaper Framing"),
+            tr("Some of the original framing could not be recovered. Check the crop before replacing the library set."));
+    }
 }
 
 QList<ScreenCrop> WallpaperSplitter::currentScreenCrops() const {
@@ -239,7 +263,7 @@ void WallpaperSplitter::applyDesktopWallpaper() {
     DBusPlasmaApplicator applicator;
     const OperationResult result = OutputService::applyManaged(
             imageItem->image(), originalImageSize, currentScreenCrops(), sourceName(),
-            imageFile.isFile() ? imageFile.absoluteFilePath() : QString(), applicator);
+            imageFile.isFile() ? imageFile.absoluteFilePath() : QString(), applicator, {}, imageItem->panoramaSize());
     if (!result.success) {
         showOperationError(result);
         return;
@@ -274,7 +298,7 @@ OperationResult WallpaperSplitter::saveCurrentSet(const QString &root) const {
     const QImage image = imageItem ? imageItem->image() : QImage();
     return OutputService::saveManaged(image, originalImageSize, currentScreenCrops(),
         sourceName(), imageFile.isFile() ? imageFile.absoluteFilePath() : QString(), root,
-        preferences.outputFormat, preferences.jpegQuality);
+        preferences.outputFormat, preferences.jpegQuality, imageItem ? imageItem->panoramaSize() : QSize());
 }
 
 void WallpaperSplitter::saveToLibrary() {
@@ -285,6 +309,21 @@ void WallpaperSplitter::saveToLibrary() {
     }
     QMessageBox::information(this, tr("Saved to Library"),
                              tr("The current crops are available in the Library."));
+}
+
+void WallpaperSplitter::replaceLibrarySet() {
+    if (!replacementSet || !imageItem) return;
+    const auto result = OutputService::replaceManaged(*replacementSet, imageItem->image(), originalImageSize,
+        currentScreenCrops(), imageFile.absoluteFilePath(), preferences.outputFormat,
+        preferences.jpegQuality, imageItem->panoramaSize());
+    if (!result.success) {
+        showOperationError(result);
+        return;
+    }
+    replacementSet.reset();
+    saveUpdateButton->hide();
+    QMessageBox::information(this, tr("Library Set Updated"),
+                             tr("The set has been updated in the library and keeps its place in the slideshow."));
 }
 
 void WallpaperSplitter::showSettings() {
@@ -483,7 +522,8 @@ void WallpaperSplitter::splitFolder() {
             result = target->currentIndex() == 0
                 ? OutputService::exportCrops(image, screens, file.fileName(), options)
                 : OutputService::saveManaged(image, source.size(), screens, file.fileName(), path, {},
-                                              preferences.outputFormat, preferences.jpegQuality);
+                                              preferences.outputFormat, preferences.jpegQuality,
+                                              batchMode == BatchLayout::Panorama ? image.size() : QSize());
         }
         if (result.success) ++completed;
         else problems.append(tr("%1: %2").arg(QFileInfo(path).fileName(), result.message));

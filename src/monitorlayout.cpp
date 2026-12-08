@@ -16,7 +16,12 @@ QImage MonitorLayout::renderPanorama(const QImage &source, const QList<QRectF> &
         if (rect.isEmpty()) return {};
         bounds = bounds.united(rect);
     }
-    QImage rendered(bounds.size().toSize(), QImage::Format_ARGB32_Premultiplied);
+    return renderPanoramaAtSize(source, bounds.size().toSize());
+}
+
+QImage MonitorLayout::renderPanoramaAtSize(const QImage &source, const QSize &size) {
+    if (source.isNull() || size.isEmpty()) return {};
+    QImage rendered(size, QImage::Format_ARGB32_Premultiplied);
     if (rendered.isNull()) return {};
     rendered.fill(Qt::black);
     // Fit the entire desktop into one proportional source crop. Drawing once

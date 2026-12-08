@@ -20,11 +20,14 @@ public:
     void stretchToLayout();
     void restoreOriginal();
     void fillToLayout();
+    QSize panoramaSize() const { return panoramaRenderSize; }
+    bool restoreRendering(const QSize &size, const QSize &panoramaSize);
 
 private:
     QImage sourceImage;
     QImage scaledImage;
     QImage resizeSource;
+    QSize panoramaRenderSize;
     ScreensItem *screenGroup{};
     Corner activeCorner{Corner::BottomRight};
     QPointF fixedSceneCorner;

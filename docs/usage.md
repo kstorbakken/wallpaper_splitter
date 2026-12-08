@@ -108,10 +108,22 @@ and preview duration.
 Use <kbd>Library</kbd> to browse saved sets. Click **Name** or **Date Added** to
 sort the list. Select a set to see its preview, source image path,
 creation time, monitor layout, crop mappings, and generated file paths. Reapply
-requires the saved monitor positions and resolutions to match the current layout;
-the original source image is not needed. Export saves a set's existing crops using
+uses the saved crops when the desktop display arrangement and resolutions match.
+Export saves a set's existing crops using
 the configured export folder, filename template, and collision handling, without
 reopening or recropping the source. Renaming changes the library label.
+
+A warning icon marks sets whose saved crops differ from your current monitor
+layout or calibration. Select the set and click **Re-crop for Current Monitors**
+to open the original image in the editor. If the image was moved, locate it when
+prompted. The editor fits your current monitors into the previous framing.
+Choose **Replace Library Set** to update the original set in place. It keeps its
+name and its place in any slideshow playlist. The new crops are used the next
+time the set is applied or played. To keep a separate version, choose
+**Apply → Save to Library**. Older sets may need a framing check if the
+original rendering cannot be recovered.
+Re-cropping needs the original image because the saved crops only contain the
+areas that were visible before.
 
 To span the Plasma lock screen, select a set and click **Set as Lock Screen**.
 The set must match your current display layout. The app installs its bundled
